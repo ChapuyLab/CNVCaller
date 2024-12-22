@@ -1,0 +1,52 @@
+digraph snakemake_dag {
+    graph[bgcolor=white, margin=0];
+    node[shape=box, style=rounded, fontname=sans,                 fontsize=10, penwidth=2];
+    edge[penwidth=2, color=grey];
+        0[label = "all", color = "0.53 0.6 0.85", style="rounded"];
+        1[label = "FilterChromosomome", color = "0.25 0.6 0.85", style="rounded"];
+        2[label = "fix", color = "0.32 0.6 0.85", style="rounded"];
+        3[label = "createCoverage", color = "0.04 0.6 0.85", style="rounded"];
+        4[label = "autoBin", color = "0.35 0.6 0.85", style="rounded"];
+        5[label = "reference", color = "0.46 0.6 0.85", style="rounded"];
+        6[label = "segment", color = "0.60 0.6 0.85", style="rounded"];
+        7[label = "FilterFFPE", color = "0.28 0.6 0.85", style="rounded"];
+        8[label = "calibrate_calls", color = "0.11 0.6 0.85", style="rounded"];
+        9[label = "filterGermline", color = "0.39 0.6 0.85", style="rounded"];
+        10[label = "purecn", color = "0.42 0.6 0.85", style="rounded"];
+        11[label = "createseg", color = "0.18 0.6 0.85", style="rounded"];
+        12[label = "importTheta", color = "0.56 0.6 0.85", style="rounded"];
+        13[label = "runTheta2", color = "0.21 0.6 0.85", style="rounded"];
+        14[label = "exportTheta", color = "0.07 0.6 0.85", style="rounded"];
+        15[label = "plot", color = "0.49 0.6 0.85", style="rounded"];
+        15 -> 0
+        11 -> 0
+        8 -> 0
+        1 -> 0
+        12 -> 0
+        6 -> 1
+        2 -> 1
+        3 -> 2
+        5 -> 2
+        7 -> 3
+        4 -> 3
+        3 -> 5
+        2 -> 6
+        9 -> 8
+        1 -> 8
+        10 -> 8
+        1 -> 10
+        11 -> 10
+        8 -> 11
+        1 -> 11
+        12 -> 11
+        1 -> 12
+        13 -> 12
+        14 -> 13
+        9 -> 14
+        1 -> 14
+        5 -> 14
+        9 -> 15
+        8 -> 15
+        1 -> 15
+        12 -> 15
+}

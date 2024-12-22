@@ -1,0 +1,16 @@
+# use-conda: true
+jobs: 10
+
+latency-wait: 60
+reason: True
+
+keep-going: True
+printshellcmds: True
+rerun-incomplete: True
+# restart-times: 2
+
+# delete-temp-output: True
+conda-prefix: /dh-projects/T-NHL-chapuy/analysis/panel-seq_analysis/processing_scripts/cnvKit/conda_env_singularity
+
+singularity-prefix: /dh-projects/T-NHL-chapuy/analysis/panel-seq_analysis/processing_scripts/cnvKit/Singularity
+singularity-args: "-B /applications/:/applications,/dh-projects/T-NHL-chapuy:/dh-projects/T-NHL-chapuy"

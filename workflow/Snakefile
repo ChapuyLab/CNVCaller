@@ -1,0 +1,44 @@
+include: "rules/common.smk"
+include: "rules/segmentation.smk"
+include: "rules/creatFlatReference.smk"
+include: "rules/pureCN.smk"
+include: "rules/filters.smk"
+include: "rules/theta2.smk"
+include: "rules/filterFFPE.smk"
+
+
+# include: "rules/create_links.smk"
+
+
+container: "docker://condaforge/mambaforge"
+
+
+calibrations = ["uncalibrated"]  # , "purecn"]  # , "theta"]
+filters = ["noFilter"]  # , "filterffpe"]
+
+
+rule all:
+    input:
+        expand(
+            wrkdir / ("{tumour}.{filteration}.cnr"),
+            filteration=filters,
+            tumour=tumour,
+        ),
+        expand(
+            wrkdir / ("{tumour}_{kind}.{filteration}.cns"),
+            kind=calibrations,
+            filteration=filters,
+            tumour=tumour,
+        ),
+        expand(
+            wrkdir / ("{tumour}_{kind}.{filteration}.seg"),
+            kind=calibrations,
+            filteration=filters,
+            tumour=tumour,
+        ),
+        expand(
+            wrkdir / ("{tumour}_{kind}.{filteration}.pdf"),
+            kind=calibrations,
+            filteration=filters,
+            tumour=tumour,
+        ),

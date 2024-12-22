@@ -1,0 +1,6 @@
+name: theta2
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - theta2==0.7

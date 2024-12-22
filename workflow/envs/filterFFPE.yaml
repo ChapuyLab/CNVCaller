@@ -1,0 +1,6 @@
+name: filterFFPE
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - bioconductor-filterffpe

@@ -1,0 +1,9 @@
+name: pureCN
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - bioconductor-purecn=2.8.1
+  - r-optparse
+  - bioconductor-txdb.hsapiens.ucsc.hg19.knowngene
+  - r-r.utils
