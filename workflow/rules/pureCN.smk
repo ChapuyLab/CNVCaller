@@ -2,16 +2,16 @@
 
 rule purecn:
     input:
-        tumor_vcf=config["vcffilepath"],
-        cnr=wrkdir / ("{tumour}_base.{filteration}.cnr"),
-        seg=wrkdir / ("{tumour}_base.{filteration}.seg"),
+        tumor_vcf=vcffilepath,
+        cnr=wrkdir / ("{tumour}.filterchrom.cnr"),
+        seg=wrkdir / ("{tumour}.filterchrom.seg"),
     output:
         # out_dir=directory(wrkdir / "purecn{filteration}"),
-        purity_file=wrkdir / "purecn.{filteration}" / ("{tumour}.csv"),
+        purity_file=wrkdir / "purecn" / ("{tumour}.csv"),
     params:
-        out_dir=lambda wc: str(wrkdir / ("purecn." + wc.filteration) / (wc.tumour)),
+        out_dir=lambda wc: str(wrkdir / "purecn" / (wc.tumour)),
         pid=pid,
-        prefix=lambda wc: wc.tumour + "." + wc.filteration,
+        prefix=lambda wc: wc.tumour,
         genome_ver="hg19" if "genome_ver" not in config else config["genome_ver"],
     conda:
         "../envs/pureCN.yaml"
@@ -20,7 +20,7 @@ rule purecn:
         runtime=72 * 60,
         nodes=1,
     log:
-        wrkdir / "logs" / ("purecn_{tumour}.{filteration}.log"),
+        wrkdir / "logs" / ("purecn_{tumour}.log"),
     shell:
         "Rscript $CONDA_PREFIX/lib/R/library/PureCN/extdata/PureCN.R "
         "--out {params.out_dir} "
@@ -35,6 +35,8 @@ rule purecn:
 
 
 def get_purity(purity_file):
+    if "purity_ploidy" in config:
+        return config["purity_ploidy"]
     if not os.path.exists(purity_file):
         return "WOOPS"
     with open(purity_file) as f:
@@ -47,14 +49,18 @@ def get_purity(purity_file):
 rule calibratePurity:
     input:
         tumor_vcf=wrkdir / "germline" / "germline.vcf",
-        cns=wrkdir / "{tumour}.{filteration}.segmetrics.cns.tmp2",
-        purity_file=wrkdir / "purecn.{filteration}" / ("{tumour}.csv"),  #if normal else [],
+        cns=wrkdir / "{tumour}_uncalibrated.cns",
+        purity_file=(
+            wrkdir / "purecn" / ("{tumour}.csv")
+            if "purity_ploidy" not in config
+            else []
+        ),
     params:
         purity_ploidy=lambda wildcards, input: get_purity(input.purity_file),  # if normal else "",
         rg_normal="-n " + rg_normal if rg_normal else "",
         rg_tumour=rg_tumour,
     output:
-        calibrated_cns=wrkdir / ("{tumour}_purecn.{filteration}.cns"),
+        calibrated_cns=wrkdir / "{tumour}_purecn.cns",
     conda:
         "../envs/cnvkit.yaml"
     resources:
@@ -62,7 +68,7 @@ rule calibratePurity:
         runtime=72 * 60,
         nodes=1,
     log:
-        wrkdir / "logs" / ("calibrate_calls_" + "{tumour}.{filteration}.log"),
+        wrkdir / "logs" / ("calibrate_calls_" + "{tumour}.log"),
     shell:
         "cnvkit.py call {input.cns} "
         "-v {input.tumor_vcf} "
@@ -70,6 +76,7 @@ rule calibratePurity:
         "-i {params.rg_tumour} "
         "{params.purity_ploidy} "
         "-o {output.calibrated_cns} "
+        "-m clonal "
         "-z 0.05 "
         "--drop-low-coverage "
         "--center median "

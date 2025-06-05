@@ -4,7 +4,7 @@ include: "rules/creatFlatReference.smk"
 include: "rules/pureCN.smk"
 include: "rules/filters.smk"
 include: "rules/theta2.smk"
-include: "rules/filterFFPE.smk"
+
 
 
 # include: "rules/create_links.smk"
@@ -13,32 +13,37 @@ include: "rules/filterFFPE.smk"
 container: "docker://condaforge/mambaforge"
 
 
-calibrations = ["uncalibrated"]  # , "purecn"]  # , "theta"]
-filters = ["noFilter"]  # , "filterffpe"]
+calibrations = ["uncalibrated"]
+if vcffilepath != '':
+    calibrations.append('purecn')
+
+# ruleorder: ciMetrics > segment
+# ruleorder: filterCI > segment
+# ruleorder: Ttest > segment
+# ruleorder: medianCenter > segment
+# # ruleorder: fix > FilterChromosomome
+# # ruleorder: FilterChromosomome > segment
+# # ruleorder: calibratePurity > segment
 
 
 rule all:
     input:
         expand(
-            wrkdir / ("{tumour}.{filteration}.cnr"),
-            filteration=filters,
+            wrkdir / "batch_output" / ("{tumour}.cnr"),
             tumour=tumour,
         ),
         expand(
-            wrkdir / ("{tumour}_{kind}.{filteration}.cns"),
-            kind=calibrations,
-            filteration=filters,
+            wrkdir / ("{tumour}_{calibration}.cns"),
+            calibration=calibrations,
             tumour=tumour,
         ),
         expand(
-            wrkdir / ("{tumour}_{kind}.{filteration}.seg"),
-            kind=calibrations,
-            filteration=filters,
+            wrkdir / ("{tumour}_{calibration}.seg"),
+            calibration=calibrations,
             tumour=tumour,
         ),
         expand(
-            wrkdir / ("{tumour}_{kind}.{filteration}.pdf"),
-            kind=calibrations,
-            filteration=filters,
+            wrkdir / ("{tumour}_{calibration}.pdf"),
+            calibration=calibrations,
             tumour=tumour,
         ),

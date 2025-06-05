@@ -1,8 +1,6 @@
 def getBatchDir(wildcards, ext):
-    if "filterffpe" in wildcards.filteration:
-        batch_dir = "batch_output.filterffpe"
-    else:
-        batch_dir = "batch_output.nofilter"
+    
+    batch_dir = "batch_output"
     if "cnn" == ext:
         return wrkdir / batch_dir / "reference.cnn"
 
@@ -12,12 +10,12 @@ def getBatchDir(wildcards, ext):
 rule FilterChromosomome:
     input:
         normal_output=[],  #wrkdir / 'batch_output' / (normal_prefix + ".cnn") if normal else [],
-        cnr=lambda wc: getBatchDir(wc, "cnr"),
-        cns=lambda wc: getBatchDir(wc, "cns"),
+        cnr=wrkdir / "batch_output" / "{tumour}.cnr",
+        cns=wrkdir / "{tumour}_uncalibrated.cns",
     output:
         normal_output=[],  #wrkdir / (normal + ".cnn") if normal else [],
-        cnr=wrkdir / ("{tumour}.{filteration}.cnr"),
-        cns=wrkdir / ("{tumour}_base.{filteration}.cns"),
+        cnr=wrkdir / ("{tumour}.filterchrom.cnr"),
+        cns=wrkdir / ("{tumour}.filterchrom.cns"),
     params:
         chromosomes=(
             [str(i) for i in range(1, 23)] + ["X", "Y", "M", "MT"]
@@ -29,29 +27,34 @@ rule FilterChromosomome:
         runtime=60,
         nodes=1,
     log:
-        wrkdir / "logs" / ("FilterChromsomes_" + "{tumour}.{filteration}.log"),
+        wrkdir / "logs" / ("FilterChromsomes_" + "{tumour}.log"),
     run:
         def checkChromosome(chromosome):
-            if chromosome.replace("chr") in params.chromosomes:
+            # print (chromosome)
+            if chromosome.replace("chr", '') in params.chromosomes:
+
                 return True
             else:
                 return False
 
 
         def checkandWrite(file_in, file_out):
-            print(file_in, file_out)
+            # print(file_in, file_out)
             with open(file_in) as in_handle, open(file_out, "w") as out_handle:
                 flag = True
                 for line in in_handle:
                     if flag:
                         out_handle.write(line)
+                        flag=False
                     else:
-                        chrom = line.split("\t")
+                        chrom = line.split("\t")[0]
+                        #print(chrom)
                         if checkChromosome(chrom):
                             out_handle.write(line)
 
+                            # print(len(input.normal_output))
 
-        print(len(input.normal_output))
+
         if len(input.normal_output) != 0:
             checkandWrite(input.normal_output, output.normal_output)
         checkandWrite(input.cnr, output.cnr)
@@ -60,7 +63,7 @@ rule FilterChromosomome:
 
 rule filterGermline:
     input:
-        tumor_vcf=config["vcffilepath"],
+        tumor_vcf=vcffilepath,
         germline=germline_file,
     output:
         germlineVcf=wrkdir / "germline" / "germline.vcf",
@@ -75,7 +78,12 @@ rule filterGermline:
 
         germline_snv = set()
         DEBUG = params.DEBUG
-        with gzip.open(input.germline, "rt") as handle:
+        def smart_open(filename, mode='rt'):
+            if filename.endswith('.gz'):
+                return gzip.open(filename, mode)
+            else:
+                return open(filename, mode)
+        with smart_open(input.germline, "rt") as handle:
             for line in handle:
                 if "#" == line[0]:
                     continue
@@ -86,24 +94,20 @@ rule filterGermline:
                         print(line[0] + line[1] + line[3] + line[4])
                         DEBUG = False
         DEBUG = params.DEBUG
-        with open(input.tumor_vcf, "r") as handle, open(
+        with smart_open(input.tumor_vcf) as handle, open(
             output.germlineVcf, "w"
         ) as handle_out:
             for line in handle:
                 if "#" == line[0]:
                     handle_out.write(line)
                 else:
-                    if "germline" in line:
-                        checkentry = line.strip().split("\t")
-                        checkentry = (
-                            checkentry[0]
-                            + checkentry[1]
-                            + checkentry[3]
-                            + checkentry[4]
-                        )
-                        if DEBUG:
-                            print(checkentry)
-                            DEBUG = False
-
-                        if checkentry in germline_snv:
-                            handle_out.write(line)
+                    trueGermline = False
+                    checkentry = line.strip().split("\t")
+                    checkentry = (
+                        checkentry[0]
+                        + checkentry[1]
+                        + checkentry[3]
+                        + checkentry[4]
+                    )
+                    if checkentry in germline_snv or trueGermline:
+                        handle_out.write(line)

@@ -40,21 +40,8 @@
 
 
 def getBam(wildcards):
-    if "filterffpe" in wildcards.batch_output:
-        bam_files = normal_bam_file
-        for i in [tumour_bam_file]:
-            bam_files.append(
-                str(wrkdir / wildcards.batch_output / "alignments" / i.split("/")[-1])
-            )
-        # print("Hi")
-        # print(bam_files)
-    elif "nofilter" in wildcards.batch_output:
-        bam_files = [tumour_bam_file] + normal_bam_file
-
-    # print(wildcards.sample)
+    bam_files = [tumour_bam_file] + normal_bam_file
     for i in bam_files:
-        # print(i.split("/")[-1].split(".")[0])
-        # print(i)
         if i.split("/")[-1].split(".")[0] == wildcards.sample:
             return i
 
@@ -65,13 +52,13 @@ rule autoBin:
         mapping_file=mapping_file,
         target_file=target_file,
     output:
-        target=wrkdir / "{batch_output}" / "target.bed",
-        antitarget=wrkdir / "{batch_output}" / "antitarget.bed",
+        target=wrkdir / "batch_output" / "target.bed",
+        antitarget=wrkdir / "batch_output" / "antitarget.bed",
     conda:
         "../envs/cnvkit.yaml"
     log:
-        stdout=wrkdir / "logs" / ("autoBin.{batch_output}.log"),
-        stderr=wrkdir / "logs" / ("autoBin.{batch_output}.log"),
+        stdout=wrkdir / "logs" / ("autoBin.log"),
+        stderr=wrkdir / "logs" / ("autoBin.log"),
     resources:
         mem_mb=4000,
         runtime=72 * 60,
@@ -83,13 +70,13 @@ rule autoBin:
 rule createCoverage:
     input:
         bam=getBam,
-        target=wrkdir / "{batch_output}" / "{target}.bed",
+        target=wrkdir / "batch_output" / "{target}.bed",
     output:
-        coverage=wrkdir / "{batch_output}" / "{sample}.{target}coverage.cnn",
+        coverage=wrkdir / "batch_output" / "{sample}.{target}coverage.cnn",
     conda:
         "../envs/cnvkit.yaml"
     log:
-        wrkdir / "logs" / ("createCoverag.{batch_output}.{sample}.{target}.log"),
+        wrkdir / "logs" / ("createCoverag.{sample}.{target}.log"),
     resources:
         mem_mb=4000,
         runtime=72 * 60,
@@ -101,17 +88,17 @@ rule createCoverage:
 rule reference:
     input:
         normals=expand(
-            wrkdir / "{{batch_output}}" / "{normal}.{target}coverage.cnn",
+            wrkdir / "batch_output" / "{normal}.{target}coverage.cnn",
             normal=[i.split("/")[-1].split(".")[0] for i in normal_bam_file],
             target=["target", "antitarget"],
         ),
         genome=genome,
     output:
-        reference=wrkdir / "{batch_output}" / "reference.cnn",
+        reference=wrkdir / "batch_output" / "reference.cnn",
     conda:
         "../envs/cnvkit.yaml"
     log:
-        wrkdir / "logs" / ("referemce.{batch_output}.log"),
+        wrkdir / "logs" / ("referemce.log"),
     resources:
         mem_mb=4000,
         runtime=72 * 60,
@@ -122,15 +109,17 @@ rule reference:
 
 rule fix:
     input:
-        target_cnn=wrkdir / "{batch_output}" / "{sample}.targetcoverage.cnn",
-        antitarget_cnn=wrkdir / "{batch_output}" / "{sample}.antitargetcoverage.cnn",
-        reference=wrkdir / "{batch_output}" / "reference.cnn",
+        target_cnn=wrkdir / "batch_output" / (tumour_prefix+".targetcoverage.cnn"),
+        antitarget_cnn=wrkdir / "batch_output" / (tumour_prefix+".antitargetcoverage.cnn"),
+        reference=(
+            wrkdir / "batch_output" / "reference.cnn" if not reference else reference
+        ),
     output:
-        cnr=wrkdir / "{batch_output}" / "{sample}.cnr",
+        cnr=wrkdir / "batch_output" / "{sample}.cnr",
     conda:
         "../envs/cnvkit.yaml"
     log:
-        wrkdir / "logs" / ("fix.{batch_output}.{sample}.log"),
+        wrkdir / "logs" / ("fix.{sample}.log"),
     resources:
         mem_mb=4000,
         runtime=72 * 60,
@@ -139,44 +128,37 @@ rule fix:
         "cnvkit.py fix {input.target_cnn} {input.antitarget_cnn} {input.reference} -o {output.cnr}"
 
 
+
 rule segment:
     input:
-        cnr=wrkdir / "{batch_output}" / "{sample}.cnr",
-        tumor_vcf=wrkdir / "germline" / "germline.vcf",
+        cnr=wrkdir / "batch_output" / "{sample}.cnr",
     params:
-        rg_normal=("-n " + rg_normal) if rg_normal else "",
-        rg_tumour=rg_tumour,
-        threshold=0.00001,
+        method="cbs" if "seg_met" not in config else config["seg_met"],
+        extra = "" if 'extra' not in config else config['extra']
     output:
-        cns=wrkdir / "{batch_output}" / "{sample}.cns",
+        cns=wrkdir / "batch_output" / "{sample}.cns-seg",
     conda:
         "../envs/cnvkit.yaml"
     log:
-        wrkdir / "logs" / ("segment.{batch_output}.{sample}.log"),
+        wrkdir / "logs" / ("segment.{sample}.log"),
     resources:
         mem_mb=4000,
         runtime=72 * 60,
         nodes=1,
     shell:
-        "cnvkit.py segment {input.cnr} -o {output.cns} "
-        "-v {input.tumor_vcf} "
-        "-t 1e-09"
-        "{params.rg_normal} "
-        "-i {params.rg_tumour} -z "
-        "--drop-low-coverage --smooth-cbs "
-        "--drop-outliers 10"
+        "cnvkit.py segment {input.cnr} -o {output.cns} -m {params.method} {params.extra}"
 
 
 rule ciMetrics:
     input:
-        cnr=wrkdir / "{sample}.{filteration}.cnr",
-        cns=wrkdir / "{sample}_base.{filteration}.cns",
+        cnr=wrkdir / "batch_output" / "{sample}.cnr",
+        cns=wrkdir / "batch_output" / "{sample}.cns-seg",
     output:
-        cns=temp(wrkdir / "{sample}.{filteration}.segmetrics.cns.tmp"),
+        cns=temp(wrkdir / "batch_output" / "{sample}_ciMetrics.cns"),
     conda:
         "../envs/cnvkit.yaml"
     log:
-        wrkdir / "logs" / ("segmetrics.{sample}.{filteration}.log"),
+        wrkdir / "logs" / ("segmetrics.{sample}.log"),
     resources:
         mem_mb=4000,
         runtime=72 * 60,
@@ -187,9 +169,9 @@ rule ciMetrics:
 
 rule filterCI:
     input:
-        cns=wrkdir / "{sample}.segmetrics.cns.tmp",
+        cns=wrkdir / "batch_output" / "{sample}_ciMetrics.cns",
     output:
-        cns=temp(wrkdir / "{sample}.call.cns.tmp"),
+        cns=temp(wrkdir / "{sample}_filterci.cns"),
     conda:
         "../envs/cnvkit.yaml"
     log:
@@ -201,17 +183,20 @@ rule filterCI:
     shell:
         "cnvkit.py call {input.cns} --method none --filter ci -o {output.cns}"
 
-
+# certain times we have seen that filterCI is merging segments
+# which should be not be merged hence to provide the user the option
+# to switch off this filtering it can declared in the config using notfilterCI boolean
+ 
 rule Ttest:
     input:
-        cnr=wrkdir / "{sample}.cnr",
-        cns=wrkdir / "{sample}.call.cns.tmp",
+        cnr=wrkdir / "batch_output" / "{sample}.cnr", 
+        cns=wrkdir / "batch_output" / "{sample}_ciMetrics.cns" if notfilterCI else wrkdir / "{sample}_filterci.cns",
     output:
-        cns=temp(wrkdir / "{sample}.segmetrics.cns.tmp2"),
+        cns=temp(wrkdir / "{sample}_ttest.cns"),
     conda:
         "../envs/cnvkit.yaml"
     log:
-        wrkdir / "logs" / ("filterCI.{sample}.log"),
+        wrkdir / "logs" / ("ttest.{sample}.log"),
     resources:
         mem_mb=4000,
         runtime=72 * 60,
@@ -222,42 +207,41 @@ rule Ttest:
 
 rule medianCenter:
     input:
-        cns=wrkdir / "{sample}.{filteration}.segmetrics.cns.tmp2",
+        cns=wrkdir / "{sample}_ttest.cns",
+        tumor_vcf=wrkdir / "germline" / "germline.vcf" if vcffilepath else [],
+    params:
+        rg_normal=("-n " + rg_normal) if rg_normal else "",
+        rg_tumour=rg_tumour,
+        vcf='-v '+str(wrkdir / "germline" / "germline.vcf") if vcffilepath else [],
     output:
-        cns=temp(wrkdir / "{sample}_uncalibrated.{filteration}.cns"),
+        cns=wrkdir / "{sample}_uncalibrated.cns",
     conda:
         "../envs/cnvkit.yaml"
     log:
-        wrkdir / "logs" / ("filterCI.{sample}.{filteration}.log"),
+        wrkdir / "logs" / ("median_center.{sample}.log"),
     resources:
         mem_mb=4000,
         runtime=72 * 60,
         nodes=1,
     shell:
-        "cnvkit.py call {input.cns} --center median -o {output.cns}"
+        "cnvkit.py call {input.cns} --center median -o {output.cns} "
+        "--drop-low-coverage "
+        "{params.vcf} "
+        "{params.rg_normal} "
+        "-i {params.rg_tumour} -z "
 
 
-rule Bintest:
-    input:
-        cnr=wrkdir / "{sample}.cnr",
-        cns=wrkdir / "{sample}.call.cns.tmp",
-    output:
-        cns=temp(wrkdir / "{sample}.bintest.cns"),
-    conda:
-        "../envs/cnvkit.yaml"
-    log:
-        wrkdir / "logs" / ("bintest.{sample}.log"),
-    resources:
-        mem_mb=4000,
-        runtime=72 * 60,
-        nodes=1,
-    shell:
-        "cnvkit.py bintest {input.cnr} -s {input.cns} --target -o {output.cns}"
-
+def getCNS(wc):
+    # if "filterchrom" in wc.sample:
+    #     # print(wrkdir / wc.sample.replace("filterchrom", "cns-filterchrom"))
+    #     # print("hi")
+    #     return wrkdir / wc.sample.replace("filterchrom", "cns-filterchrom")
+    # else:
+    return wrkdir / (wc.sample+".cns")
 
 rule createseg:
     input:
-        cns=wrkdir / "{sample}.cns",
+        cns=getCNS,
     output:
         seg=wrkdir / "{sample}.seg",
     conda:
@@ -276,29 +260,36 @@ def getTitle(wildcards):
     title = ""
     if wildcards.calibrate == "purecn":
         purity_file = (
-            wrkdir / ("purecn." + wildcards.filteration) / (wildcards.tumour + ".csv")
+            wrkdir / ("purecn") / (wildcards.tumour + ".csv")
         )
         title = wildcards.tumour + " " + get_purity(purity_file).replace("--", "")
 
         # "--purity " + purity + " --ploidy " + str(ploidy)"
     else:
         title = wildcards.tumour
-    return "--title '" + title + "'"
+    # print(pid)
+    return "--title '" + pid + " " + title + "'"
 
 
+def getCNS_forplot(wc):
+    if wc.calibrate == 'purecn':
+        return wrkdir / (wc.tumour+'_'+wc.calibrate+".cns")
+    else:
+        return wrkdir / (wc.tumour+".filterchrom.cns")
 rule plot:
     input:
-        cnr=wrkdir / ("{tumour}_uncalibrated.{filteration}.cnr"),
-        calibrated_cns=wrkdir / ("{tumour}_{calibrate}.{filteration}.cns"),
-        tumor_vcf=wrkdir / "germline" / "germline.vcf",
+        cnr=wrkdir / ("{tumour}.filterchrom.cnr"),
+        calibrated_cns=getCNS_forplot,
+        tumor_vcf=wrkdir / "germline" / "germline.vcf" if vcffilepath else [],
         # purity_file=wrkdir / "purecn.{filteration}" / ("{tumour}.csv") if normal else [],
     output:
-        plot=wrkdir / ("{tumour}_{calibrate}.{filteration}.pdf"),
-        plot_png=wrkdir / ("{tumour}_{calibrate}.{filteration}.png"),
+        plot=wrkdir / ("{tumour}_{calibrate}.pdf"),
+        plot_png=wrkdir / ("{tumour}_{calibrate}.png"),
     params:
         rg_normal=("-n " + rg_normal) if rg_normal else "",
         rg_tumour=rg_tumour,
         title=getTitle,
+        vcf = '-v '+str(wrkdir / "germline" / "germline.vcf") if vcffilepath else ''
     conda:
         "../envs/cnvkit.yaml"
     resources:
@@ -306,13 +297,13 @@ rule plot:
         runtime=72 * 60,
         nodes=1,
     log:
-        wrkdir / "logs" / ("plot_" + "{tumour}_{calibrate}.{filteration}.log"),
+        wrkdir / "logs" / ("plot_" + "{tumour}_{calibrate}.log"),
     shell:
-        "cnvkit.py scatter {input.cnr} -s {input.calibrated_cns} -v {input.tumor_vcf} -o {output.plot} "
+        "cnvkit.py scatter {input.cnr} -s {input.calibrated_cns} {params.vcf} -o {output.plot} "
         "{params.rg_normal} "
-        "-i {params.rg_tumour} -z 0.05 "
+        "-i {params.rg_tumour} "
         "{params.title} --y-max 4 --y-min -4 --fig-size 10 5 &&"
-        "cnvkit.py scatter {input.cnr} -s {input.calibrated_cns} -v {input.tumor_vcf} -o {output.plot_png} "
+        "cnvkit.py scatter {input.cnr} -s {input.calibrated_cns} {params.vcf} -o {output.plot_png} "
         "{params.rg_normal} "
-        "-i {params.rg_tumour} -z 0.05 "
+        "-i {params.rg_tumour} "
         "{params.title} --y-max 4 --y-min -4 --fig-size 10 5"
