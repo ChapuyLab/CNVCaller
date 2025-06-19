@@ -1,0 +1,20 @@
+# use-conda: true
+jobs: 10
+
+latency-wait: 60
+reason: True
+
+keep-going: True
+printshellcmds: True
+rerun-incomplete: True
+restart-times: 0
+
+
+# keep-incomplete: True
+# delete-temp-output: False
+conda-prefix: /conda_path # absolute path to where conda path should be stored
+
+singularity-prefix: /singularity # absolute path to where singularitu should be stored
+
+
+singularity-args: "-B /alpha/beta/gamma/:/alpha/beta/gamma/,/alpha/:/alpha/" # please bind all the required paths

@@ -42,6 +42,9 @@
 def getBam(wildcards):
     bam_files = [tumour_bam_file] + normal_bam_file
     for i in bam_files:
+        if isinstance(i, list):
+            return []
+
         if i.split("/")[-1].split(".")[0] == wildcards.sample:
             return i
 
@@ -109,8 +112,10 @@ rule reference:
 
 rule fix:
     input:
-        target_cnn=wrkdir / "batch_output" / (tumour_prefix+".targetcoverage.cnn"),
-        antitarget_cnn=wrkdir / "batch_output" / (tumour_prefix+".antitargetcoverage.cnn"),
+        target_cnn=wrkdir / "batch_output" / (tumour_prefix + ".targetcoverage.cnn"),
+        antitarget_cnn=wrkdir
+        / "batch_output"
+        / (tumour_prefix + ".antitargetcoverage.cnn"),
         reference=(
             wrkdir / "batch_output" / "reference.cnn" if not reference else reference
         ),
@@ -128,13 +133,12 @@ rule fix:
         "cnvkit.py fix {input.target_cnn} {input.antitarget_cnn} {input.reference} -o {output.cnr}"
 
 
-
 rule segment:
     input:
         cnr=wrkdir / "batch_output" / "{sample}.cnr",
     params:
         method="cbs" if "seg_met" not in config else config["seg_met"],
-        extra = "" if 'extra' not in config else config['extra']
+        extra="" if "extra" not in config else config["extra"],
     output:
         cns=wrkdir / "batch_output" / "{sample}.cns-seg",
     conda:
@@ -183,14 +187,20 @@ rule filterCI:
     shell:
         "cnvkit.py call {input.cns} --method none --filter ci -o {output.cns}"
 
+
 # certain times we have seen that filterCI is merging segments
 # which should be not be merged hence to provide the user the option
 # to switch off this filtering it can declared in the config using notfilterCI boolean
- 
+
+
 rule Ttest:
     input:
-        cnr=wrkdir / "batch_output" / "{sample}.cnr", 
-        cns=wrkdir / "batch_output" / "{sample}_ciMetrics.cns" if notfilterCI else wrkdir / "{sample}_filterci.cns",
+        cnr=wrkdir / "batch_output" / "{sample}.cnr",
+        cns=(
+            wrkdir / "batch_output" / "{sample}_ciMetrics.cns"
+            if notfilterCI
+            else wrkdir / "{sample}_filterci.cns"
+        ),
     output:
         cns=temp(wrkdir / "{sample}_ttest.cns"),
     conda:
@@ -212,7 +222,7 @@ rule medianCenter:
     params:
         rg_normal=("-n " + rg_normal) if rg_normal else "",
         rg_tumour=rg_tumour,
-        vcf='-v '+str(wrkdir / "germline" / "germline.vcf") if vcffilepath else [],
+        vcf="-v " + str(wrkdir / "germline" / "germline.vcf") if vcffilepath else [],
     output:
         cns=wrkdir / "{sample}_uncalibrated.cns",
     conda:
@@ -237,7 +247,8 @@ def getCNS(wc):
     #     # print("hi")
     #     return wrkdir / wc.sample.replace("filterchrom", "cns-filterchrom")
     # else:
-    return wrkdir / (wc.sample+".cns")
+    return wrkdir / (wc.sample + ".cns")
+
 
 rule createseg:
     input:
@@ -259,9 +270,7 @@ rule createseg:
 def getTitle(wildcards):
     title = ""
     if wildcards.calibrate == "purecn":
-        purity_file = (
-            wrkdir / ("purecn") / (wildcards.tumour + ".csv")
-        )
+        purity_file = wrkdir / ("purecn") / (wildcards.tumour + ".csv")
         title = wildcards.tumour + " " + get_purity(purity_file).replace("--", "")
 
         # "--purity " + purity + " --ploidy " + str(ploidy)"
@@ -272,10 +281,12 @@ def getTitle(wildcards):
 
 
 def getCNS_forplot(wc):
-    if wc.calibrate == 'purecn':
-        return wrkdir / (wc.tumour+'_'+wc.calibrate+".cns")
+    if wc.calibrate == "purecn":
+        return wrkdir / (wc.tumour + "_" + wc.calibrate + ".cns")
     else:
-        return wrkdir / (wc.tumour+".filterchrom.cns")
+        return wrkdir / (wc.tumour + ".filterchrom.cns")
+
+
 rule plot:
     input:
         cnr=wrkdir / ("{tumour}.filterchrom.cnr"),
@@ -289,7 +300,7 @@ rule plot:
         rg_normal=("-n " + rg_normal) if rg_normal else "",
         rg_tumour=rg_tumour,
         title=getTitle,
-        vcf = '-v '+str(wrkdir / "germline" / "germline.vcf") if vcffilepath else ''
+        vcf="-v " + str(wrkdir / "germline" / "germline.vcf") if vcffilepath else "",
     conda:
         "../envs/cnvkit.yaml"
     resources:

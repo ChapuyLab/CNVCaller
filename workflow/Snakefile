@@ -6,7 +6,6 @@ include: "rules/filters.smk"
 include: "rules/theta2.smk"
 
 
-
 # include: "rules/create_links.smk"
 
 
@@ -14,8 +13,8 @@ container: "docker://condaforge/mambaforge"
 
 
 calibrations = ["uncalibrated"]
-if vcffilepath != '':
-    calibrations.append('purecn')
+if vcffilepath != "":
+    calibrations.append("purecn")
 
 # ruleorder: ciMetrics > segment
 # ruleorder: filterCI > segment

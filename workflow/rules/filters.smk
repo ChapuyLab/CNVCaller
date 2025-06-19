@@ -32,7 +32,6 @@ rule FilterChromosomome:
         def checkChromosome(chromosome):
             # print (chromosome)
             if chromosome.replace("chr", '') in params.chromosomes:
-
                 return True
             else:
                 return False
