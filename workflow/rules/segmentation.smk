@@ -54,6 +54,7 @@ rule autoBin:
         bam=normal_bam_file + [tumour_bam_file],
         mapping_file=mapping_file,
         target_file=target_file,
+        genome=genome,
     output:
         target=wrkdir / "batch_output" / "target.bed",
         antitarget=wrkdir / "batch_output" / "antitarget.bed",
@@ -67,13 +68,17 @@ rule autoBin:
         runtime=72 * 60,
         nodes=1,
     shell:
-        "cnvkit.py autobin {input.bam} -g {input.mapping_file} -t {input.target_file}  --target-output-bed {output.target} --antitarget-output-bed {output.antitarget}"
+        # "echo {workflow.basedir} && "
+        "cnvkit.py autobin {input.bam} -f {input.genome} -g {input.mapping_file} -t {input.target_file}  --target-output-bed {output.target} --antitarget-output-bed {output.antitarget} && "
+        # "pwd && "
+        "python {workflow.basedir}/scripts/remove_contigs.py {output.target} {output.antitarget}"
 
 
 rule createCoverage:
     input:
         bam=getBam,
         target=wrkdir / "batch_output" / "{target}.bed",
+        genome=genome,
     output:
         coverage=wrkdir / "batch_output" / "{sample}.{target}coverage.cnn",
     conda:
@@ -85,7 +90,7 @@ rule createCoverage:
         runtime=72 * 60,
         nodes=1,
     shell:
-        "cnvkit.py coverage {input.bam} {input.target} -o {output.coverage}"
+        "cnvkit.py coverage {input.bam} {input.target} -f {input.genome} -o {output.coverage}"
 
 
 rule reference:
@@ -93,11 +98,13 @@ rule reference:
         normals=expand(
             wrkdir / "batch_output" / "{normal}.{target}coverage.cnn",
             normal=[i.split("/")[-1].split(".")[0] for i in normal_bam_file],
-            target=["target", "antitarget"],
+            target=["target", "antitarget"] if not wgs_mode else ['target'], 
         ),
         genome=genome,
     output:
         reference=wrkdir / "batch_output" / "reference.cnn",
+    params:
+        no_edge="--no-edge" if wgs_mode else "",
     conda:
         "../envs/cnvkit.yaml"
     log:
@@ -107,7 +114,7 @@ rule reference:
         runtime=72 * 60,
         nodes=1,
     shell:
-        "cnvkit.py reference {input.normals} --fasta {input.genome} -o {output.reference}"
+        "cnvkit.py reference {input.normals} --fasta {input.genome} -o {output.reference} {params.no_edge}"
 
 
 rule fix:
@@ -115,12 +122,14 @@ rule fix:
         target_cnn=wrkdir / "batch_output" / (tumour_prefix + ".targetcoverage.cnn"),
         antitarget_cnn=wrkdir
         / "batch_output"
-        / (tumour_prefix + ".antitargetcoverage.cnn"),
+        / (tumour_prefix + ".antitargetcoverage.cnn") if not wgs_mode else wrkdir / "batch_output" / "antitargetcoverage.cnn",
         reference=(
             wrkdir / "batch_output" / "reference.cnn" if not reference else reference
         ),
     output:
         cnr=wrkdir / "batch_output" / "{sample}.cnr",
+    params:
+        no_edge="--no-edge" if wgs_mode else ""
     conda:
         "../envs/cnvkit.yaml"
     log:
@@ -130,12 +139,13 @@ rule fix:
         runtime=72 * 60,
         nodes=1,
     shell:
-        "cnvkit.py fix {input.target_cnn} {input.antitarget_cnn} {input.reference} -o {output.cnr}"
+        "cnvkit.py fix {input.target_cnn} {input.antitarget_cnn} {input.reference} -o {output.cnr} {params.no_edge}"
 
 
 rule segment:
     input:
         cnr=wrkdir / "batch_output" / "{sample}.cnr",
+        tumor_vcf=wrkdir / "germline" / "germline.vcf" if vcffilepath else [],
     params:
         method="cbs" if "seg_met" not in config else config["seg_met"],
         extra="" if "extra" not in config else config["extra"],
@@ -150,7 +160,7 @@ rule segment:
         runtime=72 * 60,
         nodes=1,
     shell:
-        "cnvkit.py segment {input.cnr} -o {output.cns} -m {params.method} {params.extra}"
+        "cnvkit.py segment {input.cnr} -o {output.cns} -m {params.method} -v {input.tumor_vcf} {params.extra}"
 
 
 rule ciMetrics:
@@ -294,7 +304,7 @@ rule plot:
         tumor_vcf=wrkdir / "germline" / "germline.vcf" if vcffilepath else [],
         # purity_file=wrkdir / "purecn.{filteration}" / ("{tumour}.csv") if normal else [],
     output:
-        plot=wrkdir / ("{tumour}_{calibrate}.pdf"),
+        # plot=wrkdir / ("{tumour}_{calibrate}.pdf"),
         plot_png=wrkdir / ("{tumour}_{calibrate}.png"),
     params:
         rg_normal=("-n " + rg_normal) if rg_normal else "",
@@ -310,10 +320,10 @@ rule plot:
     log:
         wrkdir / "logs" / ("plot_" + "{tumour}_{calibrate}.log"),
     shell:
-        "cnvkit.py scatter {input.cnr} -s {input.calibrated_cns} {params.vcf} -o {output.plot} "
-        "{params.rg_normal} "
-        "-i {params.rg_tumour} "
-        "{params.title} --y-max 4 --y-min -4 --fig-size 10 5 &&"
+        # "cnvkit.py scatter {input.cnr} -s {input.calibrated_cns} {params.vcf} -o {output.plot} "
+        # "{params.rg_normal} "
+        # "-i {params.rg_tumour} "
+        # "{params.title} --y-max 4 --y-min -4 --fig-size 10 5 &&"
         "cnvkit.py scatter {input.cnr} -s {input.calibrated_cns} {params.vcf} -o {output.plot_png} "
         "{params.rg_normal} "
         "-i {params.rg_tumour} "

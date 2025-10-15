@@ -21,7 +21,7 @@ samples = [normal] + tumour
 
 genome = config["genome"]
 
-if 'target_file' in config:
+if "target_file" in config:
     target_file = config["target_file"]
 else:
     target_file = []
@@ -36,18 +36,18 @@ rg_tumour = config["rg_tumour"]
 if "tumour_bam_file" in config:
     tumour_bam_file = config["tumour_bam_file"]
 else:
-    tumour_bam_file =  []
+    tumour_bam_file = []
     print("tumour_bam_file not provided hoping this is a imported experiment")
 
 normal_bam_file = config["normal_bam_file"] if "normal_bam_file" in config else []
 
-if 'germline' in config:
+if "germline" in config:
     germline_file = config["germline"]
     vcffilepath = config["vcffilepath"]
 else:
-    vcffilepath = ''
-    germline_file=''
-    print('Running without LOH and purity predictions')
+    vcffilepath = ""
+    germline_file = ""
+    print("Running without LOH and purity predictions")
 mapping_file = config["map_file"]
 
 if "bin_size" in config:
@@ -64,15 +64,28 @@ def getoutputprefix(bam_file):
 
 
 # normal_prefix=getoutputprefix(normal_bam_file)
-if isinstance(tumour_bam_file, list ):
+if isinstance(tumour_bam_file, list):
     tumour_prefix = pid
 else:
     tumour_prefix = getoutputprefix(tumour_bam_file)
-    
+
 
 reference = config["reference"] if "reference" in config else False
 
-if 'notfilterCI' in config:
-    notfilterCI=config['notfilterCI']
+if "notfilterCI" in config:
+    notfilterCI = config["notfilterCI"]
 else:
-    notfilterCI=False
+    notfilterCI = False
+high_purity = "high_purity" in config
+
+
+wgs_mode = "wgs_mode" in config
+G1000 = []
+if wgs_mode:
+    high_purity=True
+    print("Creating an antitarget file for fix command")
+    os.system("touch "+str(wrkdir / "batch_output" / "antitargetcoverage.cnn"))
+    if 'G1000' not in config:
+        print("Please provide a filtered list of mutations as provided by ASCAT")
+    else:
+        G1000=config['G1000']

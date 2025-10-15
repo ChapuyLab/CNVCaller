@@ -42,7 +42,7 @@ rule all:
             tumour=tumour,
         ),
         expand(
-            wrkdir / ("{tumour}_{calibration}.pdf"),
+            wrkdir / ("{tumour}_{calibration}.png"),
             calibration=calibrations,
             tumour=tumour,
         ),
