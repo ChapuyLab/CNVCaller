@@ -78,14 +78,31 @@ else:
     notfilterCI = False
 high_purity = "high_purity" in config
 
+if "purity" in config:
+    if float(config["purity"])>0.8:
+        print("High Purity detected")
+        high_purity=True
+
+
 
 wgs_mode = "wgs_mode" in config
 G1000 = []
 if wgs_mode:
-    high_purity=True
     print("Creating an antitarget file for fix command")
-    os.system("touch "+str(wrkdir / "batch_output" / "antitargetcoverage.cnn"))
-    if 'G1000' not in config:
+    os.system("touch " + str(wrkdir / "batch_output" / "antitargetcoverage.cnn"))
+    if "G1000" not in config:
         print("Please provide a filtered list of mutations as provided by ASCAT")
     else:
-        G1000=config['G1000']
+        G1000 = config["G1000"]
+
+if not wgs_mode and "seg_met" in config and config["seg_met"] == "pscbs":
+    if "extra" not in config:
+        config["extra"] = "-t 0.75"
+
+
+if "ploidy" in config:
+    ploidy = True
+    max_ploidy = str(float(config["ploidy"]) + 0.5)
+    min_ploidy = str(float(config["ploidy"]) - 0.5)
+else:
+    ploidy = False

@@ -13,12 +13,20 @@ rule purecn:
         pid=pid,
         prefix=lambda wc: wc.tumour,
         genome_ver="hg19" if "genome_ver" not in config else config["genome_ver"],
+        ploidy=(
+            "--max-ploidy " + max_ploidy + " --min-ploidy " + min_ploidy
+            if ploidy
+            else ""
+        ),
+        parallel="--parallel --cores 2" if wgs_mode else "",
+        purecn_extra = config["purecn_extra"] if "purecn_extra" in config else ""
     conda:
         "../envs/pureCN.yaml"
     resources:
-        mem_mb=8000,
+        mem_mb=config["purecn_mem"] if "purecn_mem" in config else 16000,
         runtime=72 * 60,
         nodes=1,
+    threads: 8
     log:
         wrkdir / "logs" / ("purecn_{tumour}.log"),
     shell:
@@ -31,7 +39,10 @@ rule purecn:
         "--genome {params.genome_ver} "
         "--fun-segmentation Hclust "
         "--min-base-quality 20 "
-        "--force --post-optimize --seed 123"
+        "--force --post-optimize --seed 123 "
+        "{params.ploidy}"
+        " {params.parallel}"
+        " {params.purecn_extra}"
 
 
 def get_purity(purity_file):

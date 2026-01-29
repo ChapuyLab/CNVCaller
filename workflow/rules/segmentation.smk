@@ -70,8 +70,9 @@ rule autoBin:
     shell:
         # "echo {workflow.basedir} && "
         "cnvkit.py autobin {input.bam} -f {input.genome} -g {input.mapping_file} -t {input.target_file}  --target-output-bed {output.target} --antitarget-output-bed {output.antitarget} && "
-        # "pwd && "
+
         "python {workflow.basedir}/scripts/remove_contigs.py {output.target} {output.antitarget}"
+        # "pwd && "
 
 
 rule createCoverage:
@@ -98,7 +99,7 @@ rule reference:
         normals=expand(
             wrkdir / "batch_output" / "{normal}.{target}coverage.cnn",
             normal=[i.split("/")[-1].split(".")[0] for i in normal_bam_file],
-            target=["target", "antitarget"] if not wgs_mode else ['target'], 
+            target=["target", "antitarget"] if not wgs_mode else ["target"],
         ),
         genome=genome,
     output:
@@ -120,16 +121,18 @@ rule reference:
 rule fix:
     input:
         target_cnn=wrkdir / "batch_output" / (tumour_prefix + ".targetcoverage.cnn"),
-        antitarget_cnn=wrkdir
-        / "batch_output"
-        / (tumour_prefix + ".antitargetcoverage.cnn") if not wgs_mode else wrkdir / "batch_output" / "antitargetcoverage.cnn",
+        antitarget_cnn=(
+            wrkdir / "batch_output" / (tumour_prefix + ".antitargetcoverage.cnn")
+            if not wgs_mode
+            else wrkdir / "batch_output" / "antitargetcoverage.cnn"
+        ),
         reference=(
             wrkdir / "batch_output" / "reference.cnn" if not reference else reference
         ),
     output:
         cnr=wrkdir / "batch_output" / "{sample}.cnr",
     params:
-        no_edge="--no-edge" if wgs_mode else ""
+        no_edge="--no-edge" if wgs_mode else "",
     conda:
         "../envs/cnvkit.yaml"
     log:
@@ -146,9 +149,13 @@ rule segment:
     input:
         cnr=wrkdir / "batch_output" / "{sample}.cnr",
         tumor_vcf=wrkdir / "germline" / "germline.vcf" if vcffilepath else [],
+        script=workflow.basedir + "/scripts/segmentPSCBS.py",
     params:
         method="cbs" if "seg_met" not in config else config["seg_met"],
         extra="" if "extra" not in config else config["extra"],
+        rg_tumor=rg_tumour,
+        rg_normal="-n " + rg_normal if rg_normal else "",
+        output_prefix=wrkdir / "batch_output",
     output:
         cns=wrkdir / "batch_output" / "{sample}.cns-seg",
     conda:
@@ -160,7 +167,16 @@ rule segment:
         runtime=72 * 60,
         nodes=1,
     shell:
-        "cnvkit.py segment {input.cnr} -o {output.cns} -m {params.method} -v {input.tumor_vcf} {params.extra}"
+        """
+        if [ "{params.method}" = "pscbs" ]; then
+            echo "Running PSCBS segmentation..."
+            python {input.script} {input.cnr} -o {output.cns} -m pscbs {params.extra} --drop-low-coverage -v {input.tumor_vcf} -i {params.rg_tumor} \
+            {params.rg_normal} --output_prefix {params.output_prefix}
+        else
+            echo "Running {params.method} segmentation..."
+            cnvkit.py segment {input.cnr} -o {output.cns} -m {params.method} -v {input.tumor_vcf} {params.extra}
+        fi
+        """
 
 
 rule ciMetrics:
@@ -227,7 +243,11 @@ rule Ttest:
 
 rule medianCenter:
     input:
-        cns=wrkdir / "{sample}_ttest.cns",
+        cns=(
+            wrkdir / "{sample}_ttest.cns"
+            if "seg_met" not in config or "pscbs" != config["seg_met"]
+            else wrkdir / "batch_output" / "{sample}.cns-seg"
+        ),
         tumor_vcf=wrkdir / "germline" / "germline.vcf" if vcffilepath else [],
     params:
         rg_normal=("-n " + rg_normal) if rg_normal else "",

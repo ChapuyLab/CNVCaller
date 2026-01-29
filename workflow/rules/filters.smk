@@ -79,9 +79,11 @@ rule filterGermline:
         nodes=1,
     run:
         import gzip
+        from contextlib import nullcontext
         germline_snv = set()
-        ignore=["clustered_events", "t_lod", "str_contraction", "read_position", "position", "fragment_length", 
-        "multiallelic", "clipping","strand_artifact", "strand_bias", "slippage", "weak_evidence", "orientation", "haplotype"]
+        ignore=["blatReject", "clustered_events", "t_lod", "str_contraction", "read_position", "position", "fragment_length", "multiallelic", "clipping", "strand_artifact", "strand_bias", "slippage", "weak_evidence", "orientation", "haplotype"]
+        if params.rg_normal:
+            ignore.append("PASS")
         def smart_open(filename, mode='rt'):
             if filename.endswith('.gz'):
                 return gzip.open(filename, mode)
@@ -121,15 +123,29 @@ rule filterGermline:
 
         if rg_normal=='':
             with smart_open(input.germline, "rt") as handle:
-                for line in handle:
-                    germline_snv.add(line.strip())
+                if ".txt" in input.germline:
+                    for line in handle:
+                        germline_snv.add(line.strip())
+                else:
+                    for line in handle:
+                        if '#'  in line:
+                            continue
+                        else:
+                            line=line.strip().split('\t')
+                            AF=line[-1].split('AF=')[-1].split(';')[0]
+                            if ',' in AF:
+                                continue
+                            else:
+                                AF=float(AF)
+                            if AF>0.001:
+                                germline_snv.add(":".join([line[0], line[1], line[3], line[4]]))
         # df=[]    
         with smart_open(input.tumor_vcf) as handle, open(output.germlineVcf, "w") as handle_out:
             for line in handle:
                 trueGermline=False
                 if "#" == line[0]:
                     if '#CHROM' in line:
-                        print(line, rg_tumor, rg_normal)
+                        # print(line, rg_tumor, rg_normal)
                         tumor_index=[i for i,val in enumerate(line.strip().split('\t'))  if val==rg_tumor][0]
                         if rg_normal:
                             normal_index=[i for i,val in enumerate(line.strip().split('\t'))  if val==rg_normal][0]
@@ -147,6 +163,11 @@ rule filterGermline:
                             trueGermline=False
                     if trueGermline:
                         handle_out.write(line)
+                        # chrom, pos = checkentry[0], int(checkentry[1])
+                        # info = checkentry[tumor_index].split(':')
+                        # AF=float(info[2])
+                        # if params.seg_met="pscbs":
+                        #     handle_tab.write('\t'.join([str(chrom), str(pos), str(AF)])+'\n')
                         # info=checkentry[tumor_index].split(':')
                         # Ref=int(info[1].split(',')[0])
                         # Alt=int(info[1].split(',')[1])
