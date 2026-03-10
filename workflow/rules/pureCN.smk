@@ -8,6 +8,7 @@ rule purecn:
     output:
         # out_dir=directory(wrkdir / "purecn{filteration}"),
         purity_file=wrkdir / "purecn" / ("{tumour}.csv"),
+        rds_file=wrkdir / "purecn" / ("{tumour}.rds"),
     params:
         out_dir=lambda wc: str(wrkdir / "purecn" / (wc.tumour)),
         pid=pid,
@@ -19,14 +20,14 @@ rule purecn:
             else ""
         ),
         parallel="--parallel --cores 2" if wgs_mode else "",
-        purecn_extra = config["purecn_extra"] if "purecn_extra" in config else ""
+        purecn_extra=config["purecn_extra"] if "purecn_extra" in config else "",
     conda:
         "../envs/pureCN.yaml"
     resources:
-        mem_mb=config["purecn_mem"] if "purecn_mem" in config else 16000,
+        mem_mb=config["purecn_mem"] if "purecn_mem" in config else 8000,
         runtime=72 * 60,
         nodes=1,
-    threads: 8
+    threads: 1
     log:
         wrkdir / "logs" / ("purecn_{tumour}.log"),
     shell:
@@ -43,6 +44,25 @@ rule purecn:
         "{params.ploidy}"
         " {params.parallel}"
         " {params.purecn_extra}"
+
+
+rule purecn_extract_solutions:
+    input:
+        rds_file=wrkdir / "purecn" / ("{tumour}.rds"),
+    output:
+        # out_dir=directory(wrkdir / "purecn{filteration}"),
+        solutions=wrkdir / "purecn" / ("{tumour}_solutions.tsv"),
+    conda:
+        "../envs/pureCN.yaml"
+    resources:
+        mem_mb=config["purecn_mem"] if "purecn_mem" in config else 16000,
+        runtime=10,
+        nodes=1,
+    threads: 1
+    log:
+        wrkdir / "logs" / ("extract_solutions_{tumour}.log"),
+    script:
+        "../scripts/extract_solution.R"
 
 
 def get_purity(purity_file):
@@ -76,7 +96,7 @@ rule calibratePurity:
         "../envs/cnvkit.yaml"
     resources:
         mem_mb=8000,
-        runtime=72 * 60,
+        runtime=10,
         nodes=1,
     log:
         wrkdir / "logs" / ("calibrate_calls_" + "{tumour}.log"),
