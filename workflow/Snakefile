@@ -1,3 +1,6 @@
+container: "docker://condaforge/mambaforge"
+
+
 include: "rules/common.smk"
 include: "rules/segmentation.smk"
 include: "rules/creatFlatReference.smk"
@@ -7,9 +10,6 @@ include: "rules/theta2.smk"
 
 
 # include: "rules/create_links.smk"
-
-
-container: "docker://condaforge/mambaforge"
 
 
 calibrations = ["uncalibrated"]
@@ -44,5 +44,9 @@ rule all:
         expand(
             wrkdir / ("{tumour}_{calibration}.png"),
             calibration=calibrations,
+            tumour=tumour,
+        ),
+        expand(
+            wrkdir / "purecn" / ("{tumour}_solutions.tsv"),
             tumour=tumour,
         ),
