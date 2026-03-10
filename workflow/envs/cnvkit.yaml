@@ -4,4 +4,4 @@ channels:
   - bioconda
 dependencies:
   - cnvkit=0.9.12
-  - r-pscbs=0.66.0
+  - r-pscbs=0.68.0

@@ -162,7 +162,8 @@ def merge_logR_baf(cnr_df, vcf_df):
                 depth = bin_row.depth
                 bin_start= bin_row.start
                 bin_end=bin_row.end
-                rows.append({'chromosome': chrom, 'x': midpoint, 'logR': CT, 'betaT': np.nan,
+                gene=bin_row.gene
+                rows.append({'chromosome': chrom, 'x': midpoint, 'logR': CT, 'betaT': np.nan, 'gene': gene,
                 'weight': weight, 'depth': depth, 'bin_start':bin_start, 'bin_end':bin_end})
             continue
         
@@ -187,26 +188,28 @@ def merge_logR_baf(cnr_df, vcf_df):
             depth = bin_row.depth
             bin_start= bin_row.start
             bin_end=bin_row.end
-
+            gene=bin_row.gene
             if not vars_in_bin.empty:
                 # Add one row per variant
                 for _, var_row in vars_in_bin.iterrows():
-                    rows.append({'chromosome': chrom, 'x': var_row['start'], 'logR': CT, 'betaT': var_row['alt_freq'], 
+                    rows.append({'chromosome': chrom, 'x': var_row['start'], 'logR': CT, 'betaT': var_row['alt_freq'], 'gene': gene,
                     'weight': weight, 'depth': depth, 'bin_start':bin_start, 'bin_end':bin_end})
             else:
                 # Add midpoint row with betaT=NaN
                 midpoint = (bin_row.start + bin_row.end) // 2
-                rows.append({'chromosome': chrom, 'x': midpoint, 'logR': CT, 'betaT': np.nan, 'weight': weight, 'depth': depth, 'bin_start':bin_start, 'bin_end':bin_end})
+                rows.append({'chromosome': chrom, 'x': midpoint, 'logR': CT, 'betaT': np.nan, 'gene': gene, 'weight': weight, 'depth': depth, 'bin_start':bin_start, 'bin_end':bin_end})
     
     if not rows:
         raise ValueError("No data rows generated.")
     # Create DataFrame
     pscbs_df = pd.DataFrame(rows)
-    
-    # Convert chromosome to int (X=23, Y=24)
-    chrom_map = {'X': 23, 'Y': 24}
-    
+    # pscbs_df["betaT"]=pscbs_df["betaT"].fillna(0.5)
+    # Convert chromosome to int (X=23, Y=24)    
     pscbs_df['chromosome'] = pscbs_df['chromosome'].apply(lambda c: 23 if c=='X' else 24 if c == 'Y' else c).astype(int)
+
+    pscbs_df=pscbs_df[(pscbs_df["gene"]=="-") | (pscbs_df["logR"].between(-3.0, 3.0))]
+
+    # pscbs_df=pscbs_df[(pscbs_df["gene"]=="-") | (pscbs_df["logR"]>-4.0)]
     
     # Sort by chromosome and x
     pscbs_df = pscbs_df.sort_values(['chromosome', 'x']).reset_index(drop=True)
@@ -224,7 +227,7 @@ def do_segmentation(
     variants: Optional[VariantArray] = None,
     skip_low: bool = False,
     skip_outliers: int = 10,
-    min_weight: int = 0,
+    min_weight: int = 0.1,
     save_dataframe: bool = False,
     rscript_path: str = "Rscript",
     processes: int = 1,
@@ -347,9 +350,9 @@ def _do_segmentation(
         var_df.to_csv(
             tmp, index=False, sep="\t", float_format="%.6g", mode="w+t"
         )
-        var_df.to_csv(
-            "test.txt", index=False, sep="\t", float_format="%.6g", mode="w+t"
-        )
+        # var_df.to_csv(
+        #     "test.txt", index=False, sep="\t", float_format="%.6g", mode="w+t"
+        # )
         tmp.flush()
         import json
         script_strings = {
@@ -385,12 +388,16 @@ def _do_segmentation(
 
 def __main__(args: argparse.Namespace) -> None:
     cnarr = read_cna(args.filename)
+    # Lowering z to as low as possible since germline file is already pre-filtered for germline hets
+    # cnvkit thresholds is very conservative 
+    # Need to understand what ´zygosity_from_freq´ does exactly
     variants = load_het_snps(
         args.vcf,
         args.sample_id,
         args.normal_id,
-        args.min_variant_depth,
-        args.zygosity_freq
+        0,
+        # args.zygosity_freq
+        0.05 # since already providing a germline file filtered for hetsnp reduce this to as low as possible
     )
     results = do_segmentation(
         cnarr,

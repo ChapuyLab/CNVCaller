@@ -29,7 +29,7 @@ if ((sum(is.na(tbl$log2)) > 0)) {
 
 write("Segmenting the probe data", stderr())
 set.seed(0xA5EED)
-names(tbl)<-c('chromosome','x','logR','betaT', 'weight', 'depth', 'bin_start', 'bin_end')
+names(tbl)<-c('chromosome','x','logR','betaT', 'gene','weight', 'depth', 'bin_start', 'bin_end')
 
 tbl$CT<-2 * (2 ^ tbl$logR)
 gaps <- findLargeGaps(tbl, minLength = 1e+06)
@@ -37,17 +37,21 @@ knownSegments <- gapsToSegments(gaps)
 tbl$chromosome<-as.integer(tbl$chromosome)
 #setorder(tbl, chromosome, start)
 
+tbl$w<-tbl$weight
+
 # Run Non-Paired PSCBS (tumor-only)
 fit <- segmentByNonPairedPSCBS(
-    CT = tbl$CT,
-    betaT = tbl$betaT,
-    chromosome = tbl$chromosome,
-    x = tbl$x,
+    # CT = tbl$CT,
+    # betaT = tbl$betaT,
+    # chromosome = tbl$chromosome,
+    # x = tbl$x,
+    tbl[, c("chromosome", "x", "CT", "betaT", "w")],
     #verbose = TRUE,
     tauA = 0.1,
     knownSegments=knownSegments,
     undoTCN=%(threshold)s,
-    min.width=3,
+    min.width=5,
+    flavor="tcn&dh"
 )
 # fit <- pruneByHClust(fit, h = 0.0)
 
