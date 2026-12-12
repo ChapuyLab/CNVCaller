@@ -1,0 +1,30 @@
+# =============================================================================
+# Cohort Preprocessing Sub-Workflow Configuration (config/cohort_prep.yaml)
+# =============================================================================
+# Run ONE cohort_prep per capture kit & genome build so every sample shares
+# identical `autobin` bin coordinates and a consistent pooled `reference.cnn`.
+#
+# Sample sheet (`samples`) format — TSV (default) or CSV (`.csv`):
+#   sample_name	bam	sample_type
+#   CTRL_01	/path/to/ctrl01.bam	control
+#   CTRL_02	/path/to/ctrl02.cram	control
+#   TUM_01	/path/to/tum01.bam	tumor
+#   TUM_02	/path/to/tum02.bam	tumor
+# (`sample_type` is compulsory and must strictly be `control` or `tumor`; `bam` also accepts `cram`.)
+# =============================================================================
+
+samples: /abs/path/to/cohort_samples.tsv    # TSV/CSV with required `sample_name`, `bam`/`cram`, and `sample_type` (`control`|`tumor`)
+workdir: /abs/path/to/cohort_prep_output    # Output directory for bins/, coverage/, reference/, manifest
+logdir: logs                                # Relative paths resolve under workdir
+
+# --- Reference files (match capture kit & genome build) ---
+genome: hs37d5_PhiX.fa                      # Reference genome FASTA
+map_file: access-5k-mappable.grch37.bed     # CNVkit accessible regions BED
+target_file: bait.bed                       # Capture kit bait BED (omit when wgs_mode: true)
+
+# --- Optional tuning ---
+wgs_mode: false                             # Set true for WGS mode
+# bin_size: 250                             # Optional target bin size passed to `cnvkit.py autobin -b`
+autobin_max_bams: 10                        # Max BAMs passed to `autobin` (prefers `control` rows if present)
+build_reference: true                       # Pool `sample_type == control` samples into `reference/reference.cnn`
+build_flat_reference: false                 # Build `reference/FlatReference.cnn` when no controls are in sheet

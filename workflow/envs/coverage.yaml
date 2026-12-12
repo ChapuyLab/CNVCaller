@@ -1,0 +1,8 @@
+name: coverage
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - mosdepth=0.3.6
+  - bedtools
+  - numpy 

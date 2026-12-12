@@ -1,52 +1,107 @@
+# =============================================================================
+# CNVkit + PSCBS + PureCN Snakemake Pipeline Entrypoint
+# =============================================================================
+# Supported entry points:
+#   1. Full BAM/CRAM + pooled normal BAMs -> autoBin -> createCoverage
+#        -> reference -> fix -> segment -> ...
+#   2. Tumour BAM/CRAM without normals (`normal_bam_file` empty, no `reference`)
+#        -> autoBin -> createCoverage + createFlatReference -> fix -> ...
+#   3. Pre-computed tumour `.cnn` (`tumour_target_cnn` / `tumour_cnn`) + `reference`
+#        -> fix (.cnr) -> segment -> ...
+#   4. Pre-existing `{tumour}.cnr` -> segment -> ...
+# =============================================================================
+
+# NOTE: Keeping existing container tag so offline Singularity caches remain valid;
+# consider pinning a specific `condaforge/miniforge3:<version>` tag for new setups.
 container: "docker://condaforge/mambaforge"
 
 
+wildcard_constraints:
+    tumour="[^/]+",
+    sample="[^/]+",
+    run_pass="pass1|high_purity",
+    calibrate="uncalibrated|calibrated",
+
+
+# Core config parsing, entry-point resolution, and shared helper functions
 include: "rules/common.smk"
-include: "rules/segmentation.smk"
-include: "rules/creatFlatReference.smk"
-include: "rules/pureCN.smk"
+# Binning, coverage, pooled/flat reference building, and copy-ratio fixing (.cnr)
+include: "rules/preprocessing.smk"
+# Canonical chromosome filtering and germline heterozygous SNP VCF filtering
 include: "rules/filters.smk"
-include: "rules/theta2.smk"
+# Copy-number segmentation (PSCBS/CBS), segment metrics, median centering, and SEG export
+include: "rules/segmentation.smk"
+# Purity/ploidy estimation (fast default + optional PureCN), high-purity checkpoint, and calibration
+include: "rules/purity.smk"
+# Genome-wide copy-ratio + BAF plotting and 2D grid-search summary plots
+include: "rules/plotting.smk"
 
 
-# include: "rules/create_links.smk"
-
-
+# Always generate uncalibrated calls/plots; add purity/ploidy-calibrated outputs when a
+# variant VCF is configured.
 calibrations = ["uncalibrated"]
-if vcffilepath != "":
-    calibrations.append("purecn")
-
-# ruleorder: ciMetrics > segment
-# ruleorder: filterCI > segment
-# ruleorder: Ttest > segment
-# ruleorder: medianCenter > segment
-# # ruleorder: fix > FilterChromosomome
-# # ruleorder: FilterChromosomome > segment
-# # ruleorder: calibratePurity > segment
+if vcffilepath:
+    calibrations.append("calibrated")
 
 
+# Lightweight sub-second file-bookkeeping rules run locally rather than queuing cluster jobs.
+# (Pass promotion, uncalibrated CNS promotion, and high-purity checkpoint rules are declared
+# local inside `segmentation.smk` and `purity.smk`.)
+localrules:
+    all,
+    createEmptyAntitarget,
+
+
+# Target rule defining final pipeline deliverables.
 rule all:
     input:
+        # Bin-level normalized log2 copy ratios (.cnr)
         expand(
-            wrkdir / "batch_output" / ("{tumour}.cnr"),
+            wrkdir / "{tumour}.cnr",
             tumour=tumour,
         ),
+        # Final winning heterozygous germline SNP VCF (Pass 1 or widened Pass 2)
+        wrkdir / "germline" / "germline.vcf" if vcffilepath else [],
+        # Final segmented copy-number calls (.cns) for uncalibrated & calibrated tracks
         expand(
-            wrkdir / ("{tumour}_{calibration}.cns"),
+            wrkdir / "{tumour}_{calibration}.cns",
             calibration=calibrations,
             tumour=tumour,
         ),
+        # DNAcopy/IGV/GISTIC-compatible SEG exports (.seg)
         expand(
-            wrkdir / ("{tumour}_{calibration}.seg"),
+            wrkdir / "{tumour}_{calibration}.seg",
             calibration=calibrations,
             tumour=tumour,
         ),
+        # Genome-wide copy-ratio + BAF plots (.png)
         expand(
-            wrkdir / ("{tumour}_{calibration}.png"),
+            wrkdir / "{tumour}_{calibration}.png",
             calibration=calibrations,
             tumour=tumour,
         ),
+        # Ranked candidate purity/ploidy solutions table (produced in both WES & WGS for fast default, including manual overrides; skipped for PureCN WGS or PureCN manual override)
         expand(
-            wrkdir / "purecn" / ("{tumour}_solutions.tsv"),
+            wrkdir / purity_out_subdir / "{tumour}_solutions.tsv",
             tumour=tumour,
-        ),
+        ) if vcffilepath and ((not use_purecn) or (not has_purity_ploidy_override and not wgs_mode)) else [],
+        # Curated anchor-gene variant diagnostics table with local CN/LOH context (fast estimator)
+        expand(
+            wrkdir / "purity_ploidy_optimiser" / "{tumour}_anchor_variants.tsv",
+            tumour=tumour,
+        ) if vcffilepath and not use_purecn else [],
+        # 2D (ploidy, purity) grid-search landscape + top-match overlay (fast estimator, including manual override)
+        expand(
+            wrkdir / "purity_ploidy_optimiser" / "{tumour}_grid_search.png",
+            tumour=tumour,
+        ) if vcffilepath and not use_purecn else [],
+        # Combined vertical summary PNG (2D grid-search plot on top + calibrated genome plot below)
+        expand(
+            wrkdir / "{tumour}_calibrated_summary.png",
+            tumour=tumour,
+        ) if vcffilepath and not use_purecn else [],
+        # Optional #2-#5 alternative calibrated .cns/.seg/.png/.csv exports
+        expand(
+            wrkdir / "alternatives" / "{tumour}_alternatives_manifest.tsv",
+            tumour=tumour,
+        ) if vcffilepath and not has_purity_ploidy_override and not use_purecn and export_alternative_solutions != "off" else [],

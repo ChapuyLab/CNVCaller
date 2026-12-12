@@ -1,0 +1,10 @@
+name: plot
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - cnvkit=0.9.12
+  - matplotlib
+  - numpy
+  - pandas
+  - seaborn

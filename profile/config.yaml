@@ -1,3 +1,6 @@
+# =============================================================================
+# CNVkit Pipeline Workflow Profile (`--workflow-profile profile/`)
+# =============================================================================
 # use-conda: true
 jobs: 10
 
@@ -8,6 +11,15 @@ keep-going: True
 printshellcmds: True
 rerun-incomplete: True
 # restart-times: 2
+
+# Job grouping: connected rules sharing a `group:` directive (`bin_and_ref`,
+# `segment_pass1`, `segment_high_purity`, `postprocess`, `purecn*`) are
+# automatically submitted as a single cluster job (compatible with
+# `/home/sahays/snakemake/eils-smk-profile-v0.1/`).
+# Optional `group-components` (Snakemake v7 YAML list syntax) packs flat parallel
+# fan-out jobs at the same DAG depth (e.g. pooled normal `coverage` BAMs) onto one node.
+# group-components:
+#   - coverage=4
 
 # delete-temp-output: True
 conda-prefix: /dh-projects/T-NHL-chapuy/analysis/panel-seq_analysis/processing_scripts/cnvKit/conda_env_singularity

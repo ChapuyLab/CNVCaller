@@ -1,19 +1,70 @@
-genome: hs37d5_PhiX.fa # reference geneome fasta 
-germline: ALL.chrALL.SNP.phase3_integrated_v5a.20130502.genotypes.vcf.gz # 1000G germline database please version match this with the genome
-logdir: logs # path to log directory
-map_file: access-5k-mappable.grch37.bed # cnvkit access file please version match this with the genome
-normal_bam_file: # list of control samples pleease provide all controls from the same kit here in our experience using a pooled reference leads to better results
-- control1.bam
-- control2.bam
-pid: Pat11 # patient id please set this as a string for now
-rg_tumour: tumor # sample id as is present in the mutation calls 
-target_file: bait.bed # bait file for the library prep kit
-tumour_bam_file: tumor_dedup.recall.sorted.bam # bam (can be cram haven't tested) file for the tumour sample
-tumour_sample: tumor # sample name 
-vcffilepath: tumor_control_filtered.vcf # please provide a combined germline+somatic calls mutect2 input directly works strelka please combine germline and somatic call output
-workdir: tumor # absolute path to working directory
+# =============================================================================
+# CNVkit / PSCBS / Purity-Ploidy Pipeline Configuration Template
+# =============================================================================
 
-# optional tags
-notfilterCI: true # optional tag we find setting it true provides for better segmentation please set on a case to case basis
-purity_ploidy: "--purity 0.8 --ploidy 2" # since purecn produces ploidy at non integer level it might become relevant to adjust purity a little higher or lower levels
-reference: reference.cnn # since reference for all normal_file should be created once we should try to reuse it this is not a tested feature as of now
+# --- Core sample & output settings ---
+pid: Pat11                                  # Patient ID (string)
+tumour_sample: tumor                        # Output sample name
+workdir: /abs/path/to/tumor                 # Absolute path to working directory
+logdir: logs                                # Relative paths resolve under workdir
+
+# --- Reference files (required when starting from BAM/CRAM) ---
+genome: hs37d5_PhiX.fa                      # Reference genome FASTA
+map_file: access-5k-mappable.grch37.bed     # CNVkit accessible regions BED (match genome)
+target_file: bait.bed                       # Capture kit bait BED (omit in wgs_mode)
+# genome_ver: hg19                          # hg19/grch37 or hg38/grch38 (default: hg19)
+
+# --- Entry point A / B: BAM or CRAM inputs ---
+tumour_bam_file: tumor_dedup.recall.sorted.bam
+normal_bam_file:                            # Leave empty (`[]`) to auto-build a FlatReference.cnn
+  - control1.bam
+  - control2.bam
+
+# --- Entry point C: Start directly at the `.cnr` (`fix`) stage from `.cnn` + `reference` ---
+# When `tumour_target_cnn` (or alias `tumour_cnn`) and `reference` are supplied,
+# `autoBin`, `createCoverage`, and `reference`/`createFlatReference` are skipped automatically
+# (and `tumour_bam_file`, `normal_bam_file`, `target_file`, `map_file`, `genome` become optional).
+# tumour_target_cnn: tumor.targetcoverage.cnn
+# tumour_antitarget_cnn: tumor.antitargetcoverage.cnn   # Optional in WGS / target-only mode
+# reference: reference.cnn                              # Pre-built pooled or flat reference
+
+# --- Variant / BAF / Purity-Ploidy inputs (omit `vcffilepath` to run without LOH/calibration) ---
+vcffilepath: tumor_control_filtered.vcf     # Combined germline+somatic VCF
+rg_tumour: tumor                            # Tumour sample column name in VCF header
+# rg_normal: normal                         # Matched normal column name in VCF (if tumor-normal)
+# germline: referenceFiles/1000g_hg19_af001.txt.gz  # Optional in tumor-only mode: defaults to bundled referenceFiles/1000g_<hg19|hg38>_af001.txt.gz (built once via workflow/scripts/build_germline_lookup.py); also accepts a raw 1000G .vcf.gz
+
+# --- Purity & ploidy estimation settings ---
+# Default (`fast`) runs `estimate_purity_ploidy.py` (~2.5 s/sample including 2D grid plot)
+# anchored on DLBCL GSM gene bodies and saves the 2D search surface to `purity_ploidy_optimiser/`.
+# Set `purity_method: purecn` to opt into legacy PureCN.R estimation instead.
+purity_method: fast                         # fast (default) | purecn (optional)
+anchor_genes: referenceFiles/DLBCL_genes.tsv  # Curated DLBCL GSM anchor gene bodies (GENCODE v19 + hg38); set "" or false to disable
+auto_loh_rescue: true                       # Tumor-only: if tumor DNA fraction f_DNA >= threshold on pass 1, auto-rerun filterGermline (0.05<AF<0.95), re-segment, re-estimate, and recalibrate
+auto_loh_purity_rescue_threshold: 0.65      # Effective tumor DNA fraction f_DNA cutoff triggering automatic Pass-2 LOH rescue (equals purity for diploid; accounts for WGD ploidy)
+# min_purity: 0.14                          # Optional lower purity bound for fast estimator
+# max_purity: 1.00                          # Optional upper purity bound for fast estimator
+# min_ploidy: 1.60                          # Optional lower ploidy bound (default: 1.60)
+# max_ploidy: 6.0                           # Optional upper ploidy bound (default: 6.0)
+# ploidy: 2.0                               # Optional ploidy search center (+/- 0.5, applies to both fast and purecn)
+# purity_ploidy: "--purity 0.8 --ploidy 2"  # Manual override (skips purity/ploidy estimation)
+
+# --- Optional segmentation & calibration flags ---
+# seg_met: pscbs                            # cbs (default), pscbs, flasso, haar
+# extra: "-t 1.0"                           # Extra flags passed to segmenter (e.g. "-t 0.75" for PSCBS undoTCN)
+# notfilterCI: true                         # Bypass filterCI segment merging (non-PSCBS path)
+# wgs_mode: false                           # Set true for WGS mode
+# G1000: referenceFiles/G1000_lociAll_hg19_WES/combined.txt  # Optional ASCAT germline loci whitelist (WGS)
+# high_purity: false                        # Manually force tumor-only germline AF window (0.05, 0.95) from pass 1 (skips two-pass auto-rerun)
+# cellline: false                           # Cell-line mode: AF (0.01, 0.99) and CNVkit -z 0.01
+# recenter_baf: false                       # Opt-in: recenter het-SNP BAF cloud to 0.50 in filterGermline (for capture kits with strong ref-allele bias)
+# export_alternative_solutions: "off"       # "off" (default) | "manual_review" (QC warnings or low purity) | "all" — exports #2-#5 .cns/.seg/.png/.csv into alternatives/
+# low_purity_review_threshold: 0.30         # Purity cutoff triggering alternative export in "manual_review" mode (default: 0.30)
+# sex: female                               # Optional explicit chromosomal sex (male|female)
+# bin_size: 250                             # Optional target bin size for autobin
+# scratch_dir: /tmp/cnvkit_scratch          # Scratch directory for segmentation tmpdir
+# enable_job_grouping: true                 # Group connected rules into fewer cluster jobs (default: true; set false to submit per-rule)
+
+# --- Optional PureCN settings (used only when `purity_method: purecn`) ---
+# purecn_mem: 8000                          # PureCN memory allocation (MB)
+# purecn_extra: ""                          # Extra CLI flags forwarded to PureCN.R

@@ -1,83 +1,236 @@
+"""Custom CNVkit segmentation driver integrating Non-Paired PSCBS (log2 + BAF).
+
+Extends CNVkit's segmentation workflow with:
+  1. Run-aware low-coverage and outlier filtering that preserves focal homozygous
+     deletions (e.g. CDKN2A) and focal amplifications while removing isolated
+     FFPE capture dropout spikes.
+  2. WES (per-SNP row expansion) and WGS (per-bin folded-BAF median aggregation)
+     merging of `.cnr` bins with heterozygous germline SNP allele frequencies.
+  3. R `PSCBS::segmentByNonPairedPSCBS` execution via `PSCBS.PSCBS_RSCRIPT`,
+     followed by per-chromosome field aggregation back into CNVkit's `.cns` format.
+"""
+
+from __future__ import annotations
+
 import argparse
-from cnvlib.cmdutil import (
-    load_het_snps,
-    read_cna,
-    verify_sample_sex,
-    write_tsv,
-    write_text,
-    write_dataframe,
-)
-import locale
-import logging
-import tempfile
 from io import StringIO
+import json
+import logging
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 from typing import TYPE_CHECKING, Optional
 
 import numpy as np
 import pandas as pd
 from skgenome import tabio
 from skgenome.intersect import iter_slices
-from skgenome import GenomicArray
 
-
+from cnvlib.cmdutil import load_het_snps, read_cna
 from cnvlib.cnary import CopyNumArray as CNA
-from cnvlib.segfilters import squash_by_groups
+from cnvlib.segmentation import core, params, smoothing
 from cnvlib.vary import VariantArray
-from cnvlib.segmentation import smoothing, core,params
 import PSCBS
 
 if TYPE_CHECKING:
     from cnvlib.vary import VariantArray
 
 SEGMENT_METHODS = ["pscbs"]
+CANONICAL_CHROM_MAP = {str(i): i for i in range(1, 23)}
+CANONICAL_CHROM_MAP.update({"X": 23, "Y": 24, "23": 23, "24": 24})
+# Explicit off-target labels (do NOT use `params.ANTITARGET_ALIASES`, which includes '-',
+# because mosdepth / unannotated BED targets use '-' in the `gene` column).
+OFFTARGET_LABELS = frozenset({"Antitarget", "Background"})
 
-def drop_outliers(cnarr: CNA, width: int, factor: int) -> CNA:
-    """Drop outlier bins with log2 ratios too far from the trend line.
 
-    Outliers are the log2 values `factor` times the 90th quantile of absolute
-    deviations from the rolling average, within a window of given `width`. The
-    90th quantile is about 1.97 standard deviations if the log2 values are
-    Gaussian, so this is similar to calling outliers `factor` * 1.97 standard
-    deviations from the rolling mean. For a window size of 50, the breakdown
-    point is 2.5 outliers within a window, which is plenty robust for our needs.
+def _strip_chr(chrom: str) -> str:
+    """Strip any leading 'chr' prefix (case-insensitive) and uppercase sex chroms."""
+    c = str(chrom).strip()
+    if c.lower().startswith("chr"):
+        c = c[3:]
+    return c.upper()
+
+
+def _protect_contiguous_runs(
+    mask, values: np.ndarray, width: int, min_run: int = 4, max_gap: int = 1
+) -> np.ndarray:
+    """Keep outlier flags only for isolated spikes; protect contiguous same-sign focal runs.
+
+    Allows up to `max_gap` intervening non-flagged bin(s) of the same sign so a single
+    less-extreme antitarget bin inside a focal deletion/amp does not split the run.
+    """
+    out = np.asarray(mask, dtype=bool).copy()
+    if not out.any() or len(out) < min_run:
+        return out
+    vals = np.asarray(values, dtype=float)
+    local_med = (
+        pd.Series(vals).rolling(width, center=True, min_periods=1).median().to_numpy()
+    )
+    signs = np.sign(vals - local_med)
+    n = len(out)
+    i = 0
+    while i < n:
+        if not out[i]:
+            i += 1
+            continue
+        run_sign = signs[i]
+        j = i + 1
+        flagged = 1
+        gap = 0
+        last_flagged = i
+        while j < n:
+            if out[j] and signs[j] == run_sign:
+                flagged += 1
+                last_flagged = j
+                gap = 0
+                j += 1
+            elif (not out[j]) and signs[j] == run_sign and gap < max_gap:
+                gap += 1
+                j += 1
+            else:
+                break
+        if flagged >= min_run:
+            out[i : last_flagged + 1] = False
+        i = last_flagged + 1
+    return out
+
+
+def drop_low_coverage_run_aware(
+    cnarr: CNA,
+    min_run: int = 4,
+    max_gap: int = 1,
+    deep_thresh: float = -1.5,
+    floor_log2: float = -4.0,
+    require_target: bool = True,
+) -> CNA:
+    """Drop isolated zero/near-zero coverage bins, while rescuing those inside focal deletions.
+
+    Mirrors CNVkit's `drop_low_coverage` cutoff (`log2 <= -15`, `depth == 0`, or `NaN`),
+    always drops `NaN` bins, and protects finite low-coverage bins belonging to a contiguous
+    >= `min_run` deep-deletion block (`log2 <= deep_thresh`, allowing up to `max_gap`
+    intervening non-deep bin) on sequenced chromosomes (chromosome median `log2 > -10`, so
+    unsequenced female chrY is still dropped). When `require_target=True` (WES mode), a
+    rescued block must include at least one deep on-target bin so random diploid intergenic
+    Antitarget-only zero-read stretches are not falsely rescued. Rescued bins are floored to
+    `floor_log2` (-4.0) so they match the symmetric `[-4.0, 4.0]` filter and PSCBS cap.
     """
     if not len(cnarr):
         return cnarr
-    outlier_mask = np.concatenate(
-        [
-            smoothing.rolling_outlier_quantile(subarr["log2"], width, 0.95, factor)
-            for _chrom, subarr in cnarr.by_chromosome()
-        ]
-    )
-    n_outliers = outlier_mask.sum()
+    low_thresh = params.NULL_LOG2_COVERAGE - params.MIN_REF_COVERAGE
+    out = cnarr.copy()
+    keep_mask = pd.Series(True, index=out.data.index, dtype=bool)
+    n_dropped = 0
+    n_rescued = 0
+
+    for _chrom, subarr in out.by_chromosome():
+        idx = subarr.data.index
+        l2 = subarr["log2"].to_numpy(dtype=float, copy=True)
+        has_depth = "depth" in subarr
+        dp = subarr["depth"].to_numpy(dtype=float, copy=False) if has_depth else None
+        is_nan = np.isnan(l2) | (np.isnan(dp) if has_depth else False)
+        low = is_nan | (l2 <= low_thresh) | ((dp <= 0) if has_depth else False)
+        finite_l2 = l2[~is_nan]
+        chrom_med = float(np.median(finite_l2)) if len(finite_l2) else -np.inf
+
+        if low.any() and len(l2) >= min_run and chrom_med > -10.0:
+            eff_deep_thresh = min(deep_thresh, chrom_med + deep_thresh)
+            deep = (~is_nan) & (l2 <= eff_deep_thresh)
+            is_targ = (
+                ~subarr["gene"].isin(OFFTARGET_LABELS).to_numpy()
+                if "gene" in subarr
+                else np.ones(len(l2), dtype=bool)
+            )
+            protected = np.zeros(len(l2), dtype=bool)
+            n = len(deep)
+            i = 0
+            while i < n:
+                if not deep[i]:
+                    i += 1
+                    continue
+                j = i + 1
+                count = 1
+                gap = 0
+                last_deep = i
+                while j < n:
+                    if deep[j]:
+                        count += 1
+                        last_deep = j
+                        gap = 0
+                        j += 1
+                    elif gap < max_gap:
+                        gap += 1
+                        j += 1
+                    else:
+                        break
+                if count >= min_run and (
+                    (not require_target)
+                    or bool((deep[i : last_deep + 1] & is_targ[i : last_deep + 1]).any())
+                ):
+                    protected[i : last_deep + 1] = True
+                i = last_deep + 1
+            rescued = low & (~is_nan) & protected
+            if rescued.any():
+                l2[rescued] = floor_log2
+                out.data.loc[idx, "log2"] = l2
+                n_rescued += int(rescued.sum())
+            drop_mask = low & (~rescued)
+        else:
+            drop_mask = low
+        n_dropped += int(drop_mask.sum())
+        keep_mask.loc[idx] = ~drop_mask
+
+    if n_rescued:
+        logging.info(
+            "Rescued %d zero/near-zero coverage bins inside contiguous focal deletions (floored to %g)",
+            n_rescued,
+            floor_log2,
+        )
+    if n_dropped:
+        logging.info("Dropped %d isolated low-coverage bins", n_dropped)
+    return out[keep_mask.to_numpy()]
+
+
+def drop_outliers(cnarr: CNA, width: int, factor: float, min_run: int = 4) -> CNA:
+    """Drop isolated outlier bins with log2 ratios too far from the trend line.
+
+    Outliers are the log2 values `factor` times the 95th quantile of absolute
+    deviations from the rolling average, within a window of given `width`.
+    Contiguous same-sign runs of at least `min_run` bins are protected so strict
+    FFPE outlier filtering (e.g. `--drop-outliers 3`) removes isolated 1-3 bin
+    spikes without deleting focal homozygous deletions (e.g. CDKN2A) or focal amps.
+    """
+    if not len(cnarr):
+        return cnarr
+    outlier_mask = pd.Series(False, index=cnarr.data.index, dtype=bool)
+    for _chrom, subarr in cnarr.by_chromosome():
+        sub_mask = _protect_contiguous_runs(
+            smoothing.rolling_outlier_quantile(subarr["log2"], width, 0.95, factor),
+            subarr["log2"].to_numpy(),
+            width,
+            min_run=min_run,
+        )
+        outlier_mask.loc[subarr.data.index] = sub_mask
+    n_outliers = int(outlier_mask.sum())
     if n_outliers:
         logging.info(
             "Dropped %d outlier bins:\n%s%s",
             n_outliers,
-            cnarr[outlier_mask].data.head(20),
+            cnarr[outlier_mask.to_numpy()].data.head(20),
             "\n..." if n_outliers > 20 else "",
         )
-    return cnarr[~outlier_mask]
+    return cnarr[~outlier_mask.to_numpy()]
+
 
 def transfer_fields(
-    segments: CNA, cnarr: CNA, ignore: tuple[str, str, str] = params.IGNORE_GENE_NAMES
+    segments: CNA, cnarr: CNA, ignore: tuple[str, ...] = params.IGNORE_GENE_NAMES
 ) -> CNA:
-    """Map gene names, weights, depths from `cnarr` bins to `segarr` segments.
+    """Map gene names, weights, and depths from single-chromosome `cnarr` bins to `segments`.
 
-    Segment gene name is the comma-separated list of bin gene names. Segment
-    weight is the sum of bin weights, and depth is the (weighted) mean of bin
-    depths.
-
-    Also: Post-process segmentation output.
-
-    1. Ensure every chromosome has at least one segment.
-    2. Ensure first and last segment ends match 1st/last bin ends
-       (but keep log2 as-is).
-
+    Must be called **per chromosome** so first/last segment endpoint stretching
+    uses that chromosome's own first/last bin boundaries.
     """
-
-    def make_null_segment(chrom, orig_start, orig_end):
-        """Closes over 'segments'."""
+    def make_null_segment(chrom, orig_start, orig_end) -> CNA:
         vals = {
             "chromosome": chrom,
             "start": orig_start,
@@ -85,34 +238,36 @@ def transfer_fields(
             "gene": "-",
             "depth": 0.0,
             "log2": 0.0,
-            "probes": 0.0,
+            "probes": 0,
             "weight": 0.0,
         }
-        row_vals = tuple(vals[c] for c in segments.data.columns)
-        return row_vals
+        cols = list(segments.data.columns) if len(segments.data.columns) else list(vals.keys())
+        row = {c: [vals.get(c, np.nan)] for c in cols}
+        return segments.as_dataframe(pd.DataFrame(row))
 
     if not len(cnarr):
-        # This Should Never Happen (TM)
-        # raise RuntimeError("No bins for:\n" + str(segments.data))
         logging.warning("No bins for:\n%s", segments.data)
         return segments
-    
-    # Adjust segment endpoints to cover the chromosome arm's original bins
-    # (Stretch first and last segment endpoints to match first/last bins)
+
     bins_chrom = cnarr.chromosome.iat[0]
     bins_start = cnarr.start.iat[0]
     bins_end = cnarr.end.iat[-1]
     if not len(segments):
-        # All bins in this chromosome arm were dropped: make a dummy segment
+        # All bins on this chromosome were dropped before segmentation
         return make_null_segment(bins_chrom, bins_start, bins_end)
-    segments.start.iat[0] = bins_start
-    segments.end.iat[-1] = bins_end
 
-    # Aggregate segment depths, weights, gene names
-    # ENH refactor so that np/CNA.data access is encapsulated in skgenome
-    ignore += params.ANTITARGET_ALIASES
-    assert bins_chrom == segments.chromosome.iat[0]
-    cdata = cnarr.data.reset_index()
+    # Stretch first and last segment endpoints on this chromosome to match bin bounds
+    segments = segments.copy()
+    segments.data = segments.data.reset_index(drop=True)
+    segments.data.iat[0, segments.data.columns.get_loc("start")] = bins_start
+    segments.data.iat[-1, segments.data.columns.get_loc("end")] = bins_end
+
+    # Aggregate segment depths, weights, and gene names across constituent bins
+    ignore_set = set(ignore) | set(params.ANTITARGET_ALIASES)
+    assert bins_chrom == segments.chromosome.iat[0], (
+        f"Chromosome mismatch in transfer_fields: bins={bins_chrom} vs segs={segments.chromosome.iat[0]}"
+    )
+    cdata = cnarr.data.reset_index(drop=True)
     if "depth" not in cdata.columns:
         cdata["depth"] = np.exp2(cnarr["log2"].to_numpy())
     bin_genes = cdata["gene"].to_numpy()
@@ -132,8 +287,8 @@ def transfer_fields(
         else:
             bin_count = len(cdata.iloc[bin_idx])
             seg_wt = float(bin_count)
-            seg_dp = bin_depths[bin_idx].mean()
-        subgenes = [g for g in pd.unique(bin_genes[bin_idx]) if g not in ignore]
+            seg_dp = bin_depths[bin_idx].mean() if bin_count else 0.0
+        subgenes = [g for g in pd.unique(bin_genes[bin_idx]) if g not in ignore_set]
         seg_gn = ",".join(subgenes) if subgenes else "-"
         seg_genes[i] = seg_gn
         seg_weights[i] = seg_wt
@@ -144,80 +299,324 @@ def transfer_fields(
     )
     return segments
 
-def merge_logR_baf(cnr_df, vcf_df):
-    # Prepare list to collect rows
+
+def merge_logR_baf_wes(cnr_df: pd.DataFrame, vcf_df: pd.DataFrame) -> pd.DataFrame:
+    """Merge 0-indexed bin log2 ratios with 0-indexed per-variant BAFs for WES PSCBS input.
+
+    Uses O(N log N) searchsorted + groupby mapping so each bin with >= 1 variant
+    emits one row per variant (at the variant's coordinate `x` with `alt_freq` as
+    `betaT`), while bins without variants emit a single midpoint row (`betaT = NaN`).
+    (See `FUTURE_TODO.md` for planned per-SNP bin weight normalization.)
+    """
     rows = []
-    
-    # Process per chromosome
-    for chrom in cnr_df['chromosome'].unique():
-        cnr_group = cnr_df[cnr_df['chromosome'] == chrom].sort_values('start')
-        vcf_group = vcf_df[vcf_df['chromosome'] == chrom].sort_values('start') if not vcf_df.empty else pd.DataFrame()
-        
-        # For efficiency, if no VCF for this chrom, add midpoints for all bins
-        if vcf_group.empty:
-            for _, bin_row in cnr_group.iterrows():
-                midpoint = (bin_row['start'] + bin_row['end']) // 2
-                CT = bin_row.log2
-                weight = bin_row.weight
-                depth = bin_row.depth
-                bin_start= bin_row.start
-                bin_end=bin_row.end
-                gene=bin_row.gene
-                rows.append({'chromosome': chrom, 'x': midpoint, 'logR': CT, 'betaT': np.nan, 'gene': gene,
-                'weight': weight, 'depth': depth, 'bin_start':bin_start, 'bin_end':bin_end})
-            continue
-        
-        # VCF positions
-        var_starts = vcf_group['start'].values
-        
-        # CNR starts and ends
-        cnr_starts = cnr_group['start'].values
-        cnr_ends = cnr_group['end'].values
-        
-        # Find bin for each variant using searchsorted
-        bin_idxs = np.searchsorted(cnr_starts, var_starts, side='right') - 1  # Rightmost bin <= var_start
-        
-        # Group variants by bin
-        for bin_idx, bin_row in enumerate(cnr_group.itertuples()):
-            # Find variants in this bin: bin_idxs == bin_idx and var_start < bin.end
-            var_in_bin_mask = (bin_idxs == bin_idx) & (var_starts < bin_row.end)
-            vars_in_bin = vcf_group[var_in_bin_mask]
-            
-            CT = bin_row.log2
-            weight = bin_row.weight
-            depth = bin_row.depth
-            bin_start= bin_row.start
-            bin_end=bin_row.end
-            gene=bin_row.gene
-            if not vars_in_bin.empty:
-                # Add one row per variant
-                for _, var_row in vars_in_bin.iterrows():
-                    rows.append({'chromosome': chrom, 'x': var_row['start'], 'logR': CT, 'betaT': var_row['alt_freq'], 'gene': gene,
-                    'weight': weight, 'depth': depth, 'bin_start':bin_start, 'bin_end':bin_end})
-            else:
-                # Add midpoint row with betaT=NaN
+    has_vcf = vcf_df is not None and not vcf_df.empty
+    vcf_by_chrom = {}
+    if has_vcf:
+        vcf_norm = vcf_df.copy()
+        vcf_norm["_norm_chrom"] = vcf_norm["chromosome"].map(_strip_chr)
+        for nc, grp in vcf_norm.groupby("_norm_chrom", sort=False):
+            vcf_by_chrom[nc] = grp.sort_values("start")
+
+    for chrom in cnr_df["chromosome"].unique():
+        cnr_group = cnr_df[cnr_df["chromosome"] == chrom].sort_values("start").reset_index(drop=True)
+        vcf_group = vcf_by_chrom.get(_strip_chr(chrom))
+
+        if vcf_group is None or vcf_group.empty:
+            for bin_row in cnr_group.itertuples(index=False):
                 midpoint = (bin_row.start + bin_row.end) // 2
-                rows.append({'chromosome': chrom, 'x': midpoint, 'logR': CT, 'betaT': np.nan, 'gene': gene, 'weight': weight, 'depth': depth, 'bin_start':bin_start, 'bin_end':bin_end})
-    
-    if not rows:
+                rows.append(
+                    {
+                        "chromosome": chrom,
+                        "x": midpoint,
+                        "logR": bin_row.log2,
+                        "betaT": np.nan,
+                        "gene": bin_row.gene,
+                        "weight": bin_row.weight,
+                        "depth": bin_row.depth,
+                        "bin_start": bin_row.start,
+                        "bin_end": bin_row.end,
+                    }
+                )
+            continue
+
+        cnr_starts = cnr_group["start"].to_numpy()
+        cnr_ends = cnr_group["end"].to_numpy()
+        var_starts = vcf_group["start"].to_numpy()
+        var_afs = vcf_group["alt_freq"].to_numpy()
+
+        # Map each variant to its containing 0-indexed half-open bin [start, end)
+        bin_idxs = np.searchsorted(cnr_starts, var_starts, side="right") - 1
+        valid = (bin_idxs >= 0) & (bin_idxs < len(cnr_group))
+        safe_idx = np.where(valid, bin_idxs, 0)
+        in_bounds = valid & (var_starts < cnr_ends[safe_idx])
+
+        # Group mapped variants by bin index in O(N_snps)
+        vars_per_bin: dict[int, list[tuple[int, float]]] = {}
+        for b_idx, v_pos, v_af in zip(
+            bin_idxs[in_bounds], var_starts[in_bounds], var_afs[in_bounds]
+        ):
+            vars_per_bin.setdefault(int(b_idx), []).append((int(v_pos), float(v_af)))
+
+        for bin_idx, bin_row in enumerate(cnr_group.itertuples(index=False)):
+            mapped = vars_per_bin.get(bin_idx)
+            if mapped:
+                for v_pos, v_af in mapped:
+                    rows.append(
+                        {
+                            "chromosome": chrom,
+                            "x": v_pos,
+                            "logR": bin_row.log2,
+                            "betaT": v_af,
+                            "gene": bin_row.gene,
+                            "weight": bin_row.weight,
+                            "depth": bin_row.depth,
+                            "bin_start": bin_row.start,
+                            "bin_end": bin_row.end,
+                        }
+                    )
+            else:
+                midpoint = (bin_row.start + bin_row.end) // 2
+                rows.append(
+                    {
+                        "chromosome": chrom,
+                        "x": midpoint,
+                        "logR": bin_row.log2,
+                        "betaT": np.nan,
+                        "gene": bin_row.gene,
+                        "weight": bin_row.weight,
+                        "depth": bin_row.depth,
+                        "bin_start": bin_row.start,
+                        "bin_end": bin_row.end,
+                    }
+                )
+
+    return pd.DataFrame(rows)
+
+
+def merge_logR_baf_wgs(cnr_df: pd.DataFrame, vcf_df: pd.DataFrame) -> pd.DataFrame:
+    """Optimized WGS logic: Spatial Aggregation.
+
+    Calculates the median folded BAF for all variants falling within a specific
+    0-indexed bin [start, end), preventing row expansion and stabilizing FFPE noise.
+    """
+    if vcf_df is None or vcf_df.empty:
+        df = cnr_df.copy()
+        df["x"] = (df["start"] + df["end"]) // 2
+        df["betaT"] = np.nan
+        df = df.rename(columns={"log2": "logR"})
+        df["bin_start"] = df["start"]
+        df["bin_end"] = df["end"]
+        return df[
+            ["chromosome", "x", "logR", "betaT", "gene", "weight", "depth", "bin_start", "bin_end"]
+        ]
+
+    cnr_df = cnr_df.copy().sort_values(["chromosome", "start"])
+    vcf_df = vcf_df.copy().sort_values(["chromosome", "start"])
+    cnr_df["_norm_chrom"] = cnr_df["chromosome"].map(_strip_chr)
+    vcf_df["_norm_chrom"] = vcf_df["chromosome"].map(_strip_chr)
+
+    cnr_df["bin_id"] = (
+        cnr_df["chromosome"].astype(str)
+        + "_"
+        + cnr_df["start"].astype(str)
+        + "_"
+        + cnr_df["end"].astype(str)
+    )
+    processed_chroms = []
+
+    for norm_chrom in cnr_df["_norm_chrom"].unique():
+        cnr_sub = cnr_df[cnr_df["_norm_chrom"] == norm_chrom]
+        vcf_sub = vcf_df[vcf_df["_norm_chrom"] == norm_chrom]
+
+        if vcf_sub.empty:
+            continue
+
+        bin_starts = cnr_sub["start"].to_numpy()
+        bin_ends = cnr_sub["end"].to_numpy()
+        var_positions = vcf_sub["start"].to_numpy()
+
+        idx = np.searchsorted(bin_starts, var_positions, side="right") - 1
+        valid_mask = (idx >= 0) & (idx < len(cnr_sub))
+        temp_idx = np.where(valid_mask, idx, 0)
+        actual_ends = bin_ends[temp_idx]
+
+        in_bounds_mask = valid_mask & (var_positions < actual_ends)
+
+        vcf_sub = vcf_sub.copy()
+        vcf_sub["bin_id"] = np.where(
+            in_bounds_mask, cnr_sub["bin_id"].to_numpy()[temp_idx], np.nan
+        )
+        vcf_sub = vcf_sub.dropna(subset=["bin_id"])
+        if not vcf_sub.empty:
+            processed_chroms.append(vcf_sub)
+
+    if processed_chroms:
+        all_mapped_vars = pd.concat(processed_chroms, ignore_index=True)
+        # Fold BAF to [0.5, 1.0] before median aggregation so unphased LOH alleles
+        # (e.g. 0.05 and 0.95 in the same WGS bin) do not average back to 0.50.
+        all_mapped_vars["folded_baf"] = 0.5 + (all_mapped_vars["alt_freq"] - 0.5).abs()
+        baf_aggregated = (
+            all_mapped_vars.groupby("bin_id")["folded_baf"].median().reset_index()
+        )
+        baf_aggregated = baf_aggregated.rename(columns={"folded_baf": "betaT"})
+        merged_df = pd.merge(cnr_df, baf_aggregated, on="bin_id", how="left")
+    else:
+        merged_df = cnr_df.copy()
+        merged_df["betaT"] = np.nan
+
+    merged_df["x"] = (merged_df["start"] + merged_df["end"]) // 2
+    merged_df = merged_df.rename(columns={"log2": "logR"})
+    merged_df["bin_start"] = merged_df["start"]
+    merged_df["bin_end"] = merged_df["end"]
+
+    return merged_df[
+        ["chromosome", "x", "logR", "betaT", "gene", "weight", "depth", "bin_start", "bin_end"]
+    ]
+
+
+def merge_logR_baf(cnr_df: pd.DataFrame, vcf_df: Optional[pd.DataFrame], wgs_mode: bool) -> pd.DataFrame:
+    """Merge 0-indexed bins and variants, map canonical chroms to ints, and shift to 1-indexed for R."""
+    if wgs_mode:
+        pscbs_df = merge_logR_baf_wgs(cnr_df, vcf_df)
+    else:
+        pscbs_df = merge_logR_baf_wes(cnr_df, vcf_df)
+
+    if pscbs_df.empty:
         raise ValueError("No data rows generated.")
-    # Create DataFrame
-    pscbs_df = pd.DataFrame(rows)
-    # pscbs_df["betaT"]=pscbs_df["betaT"].fillna(0.5)
-    # Convert chromosome to int (X=23, Y=24)    
-    pscbs_df['chromosome'] = pscbs_df['chromosome'].apply(lambda c: 23 if c=='X' else 24 if c == 'Y' else c).astype(int)
 
-    pscbs_df=pscbs_df[(pscbs_df["gene"]=="-") | (pscbs_df["logR"].between(-3.0, 3.0))]
+    # Map canonical human chromosomes (1-22, X=23, Y=24) regardless of 'chr' prefix;
+    # drop MT/decoy/alt contigs safely instead of crashing .astype(int).
+    chrom_int = pscbs_df["chromosome"].map(lambda c: CANONICAL_CHROM_MAP.get(_strip_chr(c)))
+    n_noncanonical = int(chrom_int.isna().sum())
+    if n_noncanonical:
+        logging.warning(
+            "Dropping %d bin/SNP rows on non-canonical chromosomes prior to PSCBS.",
+            n_noncanonical,
+        )
+        pscbs_df = pscbs_df[chrom_int.notna()].copy()
+        chrom_int = chrom_int[chrom_int.notna()]
+    pscbs_df["chromosome"] = chrom_int.astype(int)
 
-    # pscbs_df=pscbs_df[(pscbs_df["gene"]=="-") | (pscbs_df["logR"]>-4.0)]
-    
-    # Sort by chromosome and x
-    pscbs_df = pscbs_df.sort_values(['chromosome', 'x']).reset_index(drop=True)
+    if pscbs_df.empty:
+        raise ValueError("No canonical chromosome rows remaining for PSCBS.")
+
+    # Convert 0-based half-open starts/positions to 1-based closed coordinates for R
+    # (bin_end in 0-based half-open == 1-based inclusive end; tabio.read('seg') shifts start back -1).
+    pscbs_df["bin_start"] = pscbs_df["bin_start"] + 1
+    pscbs_df["x"] = pscbs_df["x"] + 1
+
+    # Keep all on-target bins; symmetrically bound off-target Antitarget bins to [-4.0, 4.0]
+    # so rescued focal homdel bins (-4.0) and real high-level focal amplicons survive.
+    is_target = ~pscbs_df["gene"].isin(OFFTARGET_LABELS)
+    if wgs_mode:
+        pscbs_df = pscbs_df[pscbs_df["logR"].between(-5.0, 7.0)]
+    else:
+        pscbs_df = pscbs_df[is_target | pscbs_df["logR"].between(-4.0, 4.0)]
+
+    pscbs_df = pscbs_df.sort_values(["chromosome", "x"]).reset_index(drop=True)
     return pscbs_df
 
 
+def _compute_wave_adaptive_threshold(
+    var_df: pd.DataFrame,
+    base_threshold: float = 1.5,
+    wave_mult: float = 7.0,
+    max_threshold: float = 6.0,
+    block_size: int = 50,
+    wgs_mode: bool = False,
+) -> tuple[float, dict]:
+    """Scale PSCBS undoTCN upward for regional GC/FFPE waves OR elevated target-bin FFPE noise.
 
-    
+    Measures `all_diff_sd` (lag-1 diff MAD / sqrt(2) across autosomal bins), `targ_diff_sd`
+    (lag-1 diff MAD / sqrt(2) across on-target bins, capturing short-range FFPE bin noise),
+    and `wave_sd` (lag-1 diff MAD / sqrt(2) across non-overlapping 50-bin target medians).
+    Clean frozen/FFPE samples (`targ_diff_sd <= 0.18`) stay near `base_threshold` (1.5),
+    preserving focal deletions (e.g. CDKN2A); wavy or noisy FFPE samples scale up to
+    `min(max_threshold, max(wave_mult * wave_sd / all_diff_sd, base + 22*(targ_sd - 0.18)))`.
+    """
+    stats = {
+        "mode": "wgs_fixed" if (wgs_mode or wave_mult <= 0.0) else "wave_adaptive",
+        "base_threshold": float(base_threshold),
+        "all_diff_sd": None,
+        "targ_diff_sd": None,
+        "wave50_sd": None,
+        "wave_ratio": None,
+        "undo_tcn": float(base_threshold),
+    }
+    if wgs_mode or wave_mult <= 0.0:
+        return float(base_threshold), stats
+
+    # Deduplicate SNP-expanded WES rows back to unique autosomal bins
+    auto = var_df[var_df["chromosome"].between(1, 22)].drop_duplicates(
+        subset=["chromosome", "bin_start"]
+    )
+    if len(auto) < block_size * 4:
+        return float(base_threshold), stats
+
+    ct = auto["logR"].to_numpy(dtype=float).clip(-4.0, 4.0)
+    chroms = auto["chromosome"].to_numpy()
+    is_target = ~auto["gene"].isin(OFFTARGET_LABELS).to_numpy()
+
+    all_diffs = []
+    targ_diffs = []
+    block_diffs = []
+    for ch in np.unique(chroms):
+        mask = chroms == ch
+        c_ct = ct[mask]
+        if len(c_ct) >= 10:
+            all_diffs.append(np.diff(c_ct))
+        t_ct = c_ct[is_target[mask]]
+        if len(t_ct) >= 10:
+            targ_diffs.append(np.diff(t_ct))
+        n_blk = len(t_ct) // block_size
+        if n_blk >= 4:
+            meds = np.median(t_ct[: n_blk * block_size].reshape(n_blk, block_size), axis=1)
+            block_diffs.append(np.diff(meds))
+
+    if not all_diffs or not block_diffs:
+        return float(base_threshold), stats
+
+    def _diff_sd(parts):
+        d = np.concatenate(parts)
+        med = np.median(d)
+        return float(np.median(np.abs(d - med)) * 1.4826 / np.sqrt(2.0))
+
+    all_diff_sd = _diff_sd(all_diffs)
+    targ_diff_sd = _diff_sd(targ_diffs) if targ_diffs else all_diff_sd
+    wave_sd = _diff_sd(block_diffs)
+    if all_diff_sd <= 0.0:
+        return float(base_threshold), stats
+
+    ratio = wave_sd / all_diff_sd
+    wave_t = float(wave_mult) * ratio
+    noise_t = float(base_threshold) + max(0.0, (targ_diff_sd - 0.18) * 22.0)
+    cap = max(float(base_threshold), float(max_threshold))
+    eff_t = round(min(cap, max(float(base_threshold), wave_t, noise_t)), 3)
+    stats.update(
+        {
+            "all_diff_sd": round(all_diff_sd, 4),
+            "targ_diff_sd": round(targ_diff_sd, 4),
+            "wave50_sd": round(wave_sd, 4),
+            "wave_ratio": round(ratio, 4),
+            "wave_t": round(wave_t, 3),
+            "noise_t": round(noise_t, 3),
+            "undo_tcn": eff_t,
+        }
+    )
+    logging.info(
+        "Wave-adaptive undoTCN: base=%.2f, all_diff_sd=%.3f, targ_diff_sd=%.3f, wave%d_sd=%.3f "
+        "(ratio=%.2f, wave_t=%.2f, noise_t=%.2f) -> undoTCN=%.2f",
+        base_threshold,
+        all_diff_sd,
+        targ_diff_sd,
+        block_size,
+        wave_sd,
+        ratio,
+        wave_t,
+        noise_t,
+        eff_t,
+    )
+    return eff_t, stats
 
 
 def do_segmentation(
@@ -226,14 +625,18 @@ def do_segmentation(
     threshold: Optional[float] = None,
     variants: Optional[VariantArray] = None,
     skip_low: bool = False,
-    skip_outliers: int = 10,
-    min_weight: int = 0.1,
+    skip_outliers: float = 10,
+    min_weight: float = 0.1,
     save_dataframe: bool = False,
     rscript_path: str = "Rscript",
     processes: int = 1,
     smooth_cbs: bool = False,
-    output_prefix: str = '',
-) -> CNA:
+    output_prefix: str = "",
+    wgs_mode: bool = False,
+    base_threshold: float = 1.5,
+    wave_mult: float = 7.0,
+    max_threshold: float = 6.0,
+):
     """Infer copy number segments from the given coverage table."""
     if method not in SEGMENT_METHODS:
         raise ValueError(
@@ -243,19 +646,21 @@ def do_segmentation(
             + repr(method)
         )
 
-    if threshold is None:
+    if threshold is None and method != "pscbs":
         threshold = {
             "cbs": 0.0001,
             "flasso": 0.0001,
             "haar": 0.0001,
-            "pscbs": 2,
         }.get(method)
     msg = "Segmenting with method " + repr(method)
-    if threshold is not None:
+    if method == "pscbs":
+        if threshold is not None:
+            msg += f", fixed undoTCN={threshold} (explicit -t override)"
+        else:
+            msg += f", wave-adaptive undoTCN (base={base_threshold}, mult={wave_mult}, max={max_threshold})"
+    elif threshold is not None:
         if method.startswith("hmm"):
             msg += f", smoothing window size {threshold},"
-        elif method == "pscbs":
-            msg += f", undoTCN set to {threshold}"
         else:
             msg += f", significance threshold {threshold},"
     msg += f" in {processes} processes"
@@ -271,18 +676,23 @@ def do_segmentation(
         min_weight,
         save_dataframe,
         rscript_path,
+        processes=processes,
+        smooth_cbs=smooth_cbs,
+        wgs_mode=wgs_mode,
         output_prefix=output_prefix,
+        base_threshold=base_threshold,
+        wave_mult=wave_mult,
+        max_threshold=max_threshold,
     )
     if save_dataframe:
         cna, rstr = cna
-        rstr = _to_str(rstr)
-
-
+        rstr = rstr.decode("utf-8") if isinstance(rstr, bytes) else str(rstr)
 
     cna.sort_columns()
     if save_dataframe:
         return cna, rstr
     return cna
+
 
 def _do_segmentation(
     cnarr: CNA,
@@ -290,29 +700,36 @@ def _do_segmentation(
     threshold: Optional[float],
     variants: Optional[VariantArray] = None,
     skip_low: bool = False,
-    skip_outliers: int = 10,
-    min_weight: int = 0,
+    skip_outliers: float = 10,
+    min_weight: float = 0.0,
     save_dataframe: bool = False,
     rscript_path: str = "Rscript",
+    processes: int = 1,
     smooth_cbs: bool = False,
-    output_prefix: str =''
-) -> CNA:
-    """Infer copy number segments from the given coverage table."""
+    wgs_mode: bool = False,
+    output_prefix: str = "",
+    base_threshold: float = 1.5,
+    wave_mult: float = 7.0,
+    max_threshold: float = 6.0,
+):
+    """Filter bins, invoke R PSCBS via CLI arguments, and transfer fields per chromosome."""
     if not len(cnarr):
-        return cnarr
+        return (cnarr, "") if save_dataframe else cnarr
+
+    # Detect original chromosome naming style ('chr1' vs '1') to restore after PSCBS
+    has_chr_prefix = bool(
+        cnarr["chromosome"].astype(str).str.lower().str.startswith("chr").any()
+    )
+    chr_prefix = "chr" if has_chr_prefix else ""
+
     filtered_cn = cnarr.copy()
-    # Filter out bins with no or near-zero sequencing coverage
-    if skip_low:
-        filtered_cn = filtered_cn.drop_low_coverage(verbose=False)
-    # Filter by distance from rolling quantiles
-    if skip_outliers:
-        filtered_cn = drop_outliers(filtered_cn, 50, skip_outliers)
-    # Filter by bin weights
+    # Filter by bin weights first so zero/near-zero weight unmappable bins cannot
+    # form false runs that rescue neighboring diploid Antitarget bins.
     if min_weight:
         weight_too_low = (filtered_cn["weight"] < min_weight).fillna(True)
     else:
         weight_too_low = (filtered_cn["weight"] == 0).fillna(True)
-    n_weight_too_low = weight_too_low.sum() if len(weight_too_low) else 0
+    n_weight_too_low = int(weight_too_low.sum()) if len(weight_too_low) else 0
     if n_weight_too_low:
         filtered_cn = filtered_cn[~weight_too_low]
         if min_weight:
@@ -322,83 +739,125 @@ def _do_segmentation(
         else:
             logging.debug("Dropped %d bins with zero weight", n_weight_too_low)
 
+    # Filter isolated zero/near-zero bins while rescuing focal homozygous deletions
+    if skip_low:
+        filtered_cn = drop_low_coverage_run_aware(
+            filtered_cn, require_target=(not wgs_mode)
+        )
+    # Filter isolated rolling-quantile outlier spikes while protecting focal runs
+    if skip_outliers:
+        filtered_cn = drop_outliers(filtered_cn, 50, skip_outliers)
+
     if len(filtered_cn) != len(cnarr):
         msg = f"Dropped {len(cnarr) - len(filtered_cn)} / {len(cnarr)} bins"
         if cnarr["chromosome"].iat[0] == cnarr["chromosome"].iat[-1]:
             msg += " on chromosome " + str(cnarr["chromosome"].iat[0])
         logging.info(msg)
     if not len(filtered_cn):
-        return filtered_cn
-    
-    seg_out = ""
-    rscript = {
-        "pscbs": PSCBS.PSCBS_RSCRIPT,
-    }[method]
+        return (filtered_cn, "") if save_dataframe else filtered_cn
 
-    filtered_cn["start"] += 1  # Convert to 1-indexed coordinates for R
-    # filtered_cn["baf"] = variants.baf_by_ranges(filtered_cn)
-    # print(filtered_cn.data)
-    var_df=merge_logR_baf(filtered_cn.data, variants.data)
-    # print(filtered_cn[filtered_cn.chromosome=="17"].data)
-    # import seaborn as sns
-    # import matplotlib.pyplot as plt
-    # sns.scatterplot(data=filtered_cn[filtered_cn.chromosome=="17"].data, x="start", y="alt_freq")
-    # plt.savefig(output_prefix+"/lala.pdf")
-    # exit()
-    with tempfile.NamedTemporaryFile(suffix=".cnr", mode="w+t") as tmp:
-        # TODO tabio.write(filtered_cn, tmp, 'seg')
-        var_df.to_csv(
-            tmp, index=False, sep="\t", float_format="%.6g", mode="w+t"
-        )
-        # var_df.to_csv(
-        #     "test.txt", index=False, sep="\t", float_format="%.6g", mode="w+t"
-        # )
-        tmp.flush()
-        import json
-        script_strings = {
-            "probes_fname": tmp.name,
-            "sample_id": cnarr.sample_id,
-            "threshold": threshold,
-            "smooth_cbs": smooth_cbs,
-            "output_prefix": output_prefix,
-        }
-        
-        # with open("temp.txt", "w") as handle:
-        #     handle.write(rscript % script_strings)
-        with core.temp_write_text(
-            rscript % script_strings, mode="w+t"
-        ) as script_fname:
-            seg_out = core.call_quiet(
-                rscript_path, "--no-restore", "--no-environ", script_fname
+    rscript = {"pscbs": PSCBS.PSCBS_RSCRIPT}[method]
+
+    # Merge 0-indexed bins and variants (safe when variants is None), then shift to 1-indexed
+    vcf_df = variants.data if variants is not None else None
+    var_df = merge_logR_baf(filtered_cn.data, vcf_df, wgs_mode)
+
+    seg_stats = None
+    if method == "pscbs":
+        if threshold is not None:
+            eff_threshold = float(threshold)
+            seg_stats = {"mode": "fixed", "undo_tcn": eff_threshold}
+        else:
+            eff_threshold, seg_stats = _compute_wave_adaptive_threshold(
+                var_df,
+                base_threshold=base_threshold,
+                wave_mult=wave_mult,
+                max_threshold=max_threshold,
+                wgs_mode=wgs_mode,
             )
-    
-    # Convert R dataframe contents (SEG) to a proper CopyNumArray
-    # NB: Automatically shifts 'start' back from 1- to 0-indexed
-    # print(seg_out.decode())
-    
-    segarr = tabio.read(StringIO(seg_out.decode()), "seg", into=CNA)
+        if output_prefix and seg_stats is not None:
+            try:
+                out_dir = Path(output_prefix)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / f"{cnarr.sample_id}_seg_stats.json").write_text(
+                    json.dumps(seg_stats, indent=2) + "\n"
+                )
+            except Exception as exc:
+                logging.warning("Could not write seg_stats.json: %s", exc)
+    else:
+        eff_threshold = threshold
 
+    workers = processes if (processes and processes > 0) else 1
+    with tempfile.NamedTemporaryFile(suffix=".cnr", mode="w+t") as tmp:
+        var_df.to_csv(tmp, index=False, sep="\t", float_format="%.6g")
+        tmp.flush()
+        with core.temp_write_text(rscript, mode="w+t") as script_fname:
+            cmd = [
+                rscript_path,
+                "--no-restore",
+                "--no-environ",
+                script_fname,
+                tmp.name,
+                str(cnarr.sample_id),
+                str(eff_threshold),
+                str(output_prefix or ""),
+                str(workers),
+                chr_prefix,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                if proc.stderr:
+                    sys.stderr.write("=== Rscript PSCBS stderr ===\n")
+                    sys.stderr.write(proc.stderr)
+                    if not proc.stderr.endswith("\n"):
+                        sys.stderr.write("\n")
+                    sys.stderr.flush()
+                err_tail = (proc.stderr or "").strip().splitlines()[-15:]
+                raise RuntimeError(
+                    f"Rscript PSCBS failed (exit {proc.returncode}):\n"
+                    f"$ {' '.join(cmd)}\n"
+                    + ("\n".join(err_tail) if err_tail else "(no stderr output)")
+                )
+            seg_out = proc.stdout
+
+    # Convert R SEG table stdout back into a 0-indexed CNVkit CopyNumArray
+    seg_text = seg_out.decode("utf-8") if isinstance(seg_out, bytes) else str(seg_out)
+    segarr = tabio.read(StringIO(seg_text), "seg", into=CNA)
     segarr.meta = cnarr.meta.copy()
-    # print(segarr.data)
-    segarr = transfer_fields(segarr, cnarr)
+
+    # Transfer gene names, weights, and depths PER CHROMOSOME so each chromosome's
+    # endpoints snap to its own bins (prevents female chrX end-coordinate corruption).
+    seg_by_chrom = {chrom: sub for chrom, sub in segarr.by_chromosome()}
+    transferred_parts = []
+    for chrom, subcn in cnarr.by_chromosome():
+        subseg = seg_by_chrom.get(chrom)
+        if subseg is None or not len(subseg):
+            continue
+        transferred_parts.append(transfer_fields(subseg, subcn).data)
+
+    if transferred_parts:
+        segarr = segarr.as_dataframe(pd.concat(transferred_parts, ignore_index=True))
+        segarr.meta = cnarr.meta.copy()
+
     if save_dataframe:
         return segarr, seg_out
     return segarr
 
 
 def __main__(args: argparse.Namespace) -> None:
+    """CLI entry point: load `.cnr` and optional hetSNP VCF, run PSCBS, and write `.cns`."""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     cnarr = read_cna(args.filename)
-    # Lowering z to as low as possible since germline file is already pre-filtered for germline hets
-    # cnvkit thresholds is very conservative 
-    # Need to understand what ´zygosity_from_freq´ does exactly
-    variants = load_het_snps(
-        args.vcf,
-        args.sample_id,
-        args.normal_id,
-        0,
-        # args.zygosity_freq
-        0.05 # since already providing a germline file filtered for hetsnp reduce this to as low as possible
-    )
+    variants = None
+    if args.vcf:
+        # Use CLI-supplied depth and zygosity thresholds (defaults match pre-filtered germline VCFs)
+        variants = load_het_snps(
+            args.vcf,
+            args.sample_id,
+            args.normal_id,
+            args.min_variant_depth,
+            args.zygosity_freq,
+        )
     results = do_segmentation(
         cnarr,
         args.method,
@@ -409,7 +868,11 @@ def __main__(args: argparse.Namespace) -> None:
         save_dataframe=bool(args.dataframe),
         rscript_path=args.rscript_path,
         processes=args.processes,
-        output_prefix=args.output_prefix,
+        output_prefix=args.output_prefix or "",
+        wgs_mode=bool(args.wgs),
+        base_threshold=args.base_threshold,
+        wave_mult=args.wave_mult,
+        max_threshold=args.max_threshold,
     )
     if args.dataframe:
         segments, dframe = results
@@ -423,10 +886,11 @@ def __main__(args: argparse.Namespace) -> None:
 
 P_segment = argparse.ArgumentParser(
     description="CNVkit, a command-line toolkit for copy number analysis.",
-    
 )
 
-
+P_segment.add_argument(
+    "--wgs", action="store_true", help="Enable WGS processing mode"
+)
 P_segment.add_argument(
     "filename", help="Bin-level log2 ratios (.cnr file), as produced by 'fix'."
 )
@@ -439,43 +903,59 @@ P_segment.add_argument(
 P_segment.add_argument(
     "-d",
     "--dataframe",
-    help="""File name to save the raw R dataframe emitted by CBS or Fused Lasso. (Useful
+    help="""File name to save the raw R dataframe emitted by PSCBS. (Useful
             for debugging.)""",
 )
-
 P_segment.add_argument(
     "--output_prefix",
-    help="""File path to save the raw segmentation emitted by PSCBS  (Useful for debugging.)""",
+    default="",
+    help="""Directory path to save the diagnostic PSCBS track PDF (empty skips PDF).""",
 )
-
-
 P_segment.add_argument(
     "-m",
     "--method",
     default="pscbs",
-    help="""Segmentation method (see docs), or 'none' for chromosome arm-level averages
-            as segments. [Default: %(default)s]""",
+    help="""Segmentation method [Default: %(default)s]""",
 )
 P_segment.add_argument(
     "-t",
     "--threshold",
     type=float,
-    help="""Significance threshold (p-value or FDR, depending on method) to accept
-            breakpoints during segmentation. For HMM methods, this is the smoothing
-            window size.""",
+    help="""Force a fixed undoTCN threshold for PSCBS segmentation (disables
+            wave-adaptive scaling when specified). [Default: wave-adaptive]""",
+)
+P_segment.add_argument(
+    "--base-threshold",
+    type=float,
+    default=1.5,
+    help="""Floor undoTCN used by wave-adaptive mode when -t/--threshold is
+            not specified. [Default: %(default)g]""",
+)
+P_segment.add_argument(
+    "--wave-mult",
+    type=float,
+    default=7.0,
+    help="""Multiplier on (wave50_sd / all_diff_sd) for WES wave-adaptive undoTCN
+            scaling (when -t is not set). Set to 0 to disable wave scaling. [Default: %(default)g]""",
+)
+P_segment.add_argument(
+    "--max-threshold",
+    type=float,
+    default=6.0,
+    help="""Upper cap for WES wave-adaptive undoTCN scaling. [Default: %(default)g]""",
 )
 P_segment.add_argument(
     "--drop-low-coverage",
     action="store_true",
-    help="""Drop very-low-coverage bins before segmentation to avoid false-positive
-            deletions in poor-quality tumor samples.""",
+    help="""Drop isolated very-low-coverage bins before segmentation while rescuing
+            contiguous focal deletions.""",
 )
 P_segment.add_argument(
     "--drop-outliers",
     metavar="FACTOR",
     type=float,
     default=10,
-    help="""Drop outlier bins more than this many multiples of the 95th quantile away
+    help="""Drop isolated outlier bins more than this many multiples of the 95th quantile away
             from the average within a rolling window. Set to 0 for no outlier filtering.
             [Default: %(default)g]""",
 )
@@ -483,18 +963,16 @@ P_segment.add_argument(
     "--rscript-path",
     metavar="PATH",
     default="Rscript",
-    help="""Path to the Rscript executable to use for running R code. Use this option
-            to specify a non-default R installation. [Default: %(default)s]""",
+    help="""Path to the Rscript executable to use for running R code. [Default: %(default)s]""",
 )
 P_segment.add_argument(
     "-p",
     "--processes",
     nargs="?",
     type=int,
-    const=0,
+    const=1,
     default=1,
-    help="""Number of subprocesses to segment in parallel. Give 0 or a negative value to
-            use the maximum number of available CPUs. [Default: use 1 process]""",
+    help="""Number of parallel R workers for PSCBS. [Default: 1]""",
 )
 
 P_segment_vcf = P_segment.add_argument_group(
@@ -511,20 +989,18 @@ P_segment_vcf.add_argument(
     "-i",
     "--sample-id",
     help="""Specify the name of the sample in the VCF (-v/--vcf) to use for b-allele
-            frequency extraction and as the default plot title.""",
+            frequency extraction.""",
 )
 P_segment_vcf.add_argument(
     "-n",
     "--normal-id",
-    help="""Corresponding normal sample ID in the input VCF (-v/--vcf). This sample is
-            used to select only germline SNVs to plot b-allele frequencies.""",
+    help="""Corresponding normal sample ID in the input VCF (-v/--vcf).""",
 )
 P_segment_vcf.add_argument(
     "--min-variant-depth",
     type=int,
-    default=20,
-    help="""Minimum read depth for a SNV to be displayed in the b-allele frequency plot.
-            [Default: %(default)s]""",
+    default=0,
+    help="""Minimum read depth for a SNV to be loaded from VCF. [Default: %(default)s]""",
 )
 P_segment_vcf.add_argument(
     "-z",
@@ -532,12 +1008,13 @@ P_segment_vcf.add_argument(
     metavar="ALT_FREQ",
     nargs="?",
     type=float,
-    const=0.25,
+    const=0.05,
+    default=0.05,
     help="""Ignore VCF's genotypes (GT field) and instead infer zygosity from allele
-            frequencies. [Default if used without a number: %(const)s]""",
+            frequencies. [Default: %(default)s]""",
 )
 
 P_segment.set_defaults(func=__main__)
-if __name__== "__main__":
-    args= P_segment.parse_args()
-__main__(args)
+if __name__ == "__main__":
+    args = P_segment.parse_args()
+    __main__(args)

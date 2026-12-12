@@ -1,0 +1,17 @@
+.ipynb_checkpoints/
+array_logs/
+array_scripts/
+HetSNP.ipynb
+sbatch*
+
+Singularity/
+conda_env_singularity/
+workflow/scripts/annovar/
+
+referenceFiles/
+
+reference_ucsc
+executables
+
+**/__pycache__/
+*.pyc

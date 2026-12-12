@@ -1,0 +1,567 @@
+\documentclass[10.5pt,a4paper]{article}
+
+\usepackage[margin=1.8cm, top=2.1cm, bottom=2.1cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath}
+\usepackage{helvet}
+\usepackage{xcolor}
+\usepackage{colortbl}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usepackage{fancyhdr}
+\usepackage{hyperref}
+\usepackage{parskip}
+
+\usetikzlibrary{shapes.geometric, arrows.meta, positioning, fit, calc}
+
+% Clean sans-serif typography
+\renewcommand{\familydefault}{\sfdefault}
+
+% Color palette matching the pipeline plot
+\definecolor{navy}{HTML}{0F172A}
+\definecolor{slate}{HTML}{334155}
+\definecolor{muted}{HTML}{64748B}
+\definecolor{linegray}{HTML}{CBD5E1}
+\definecolor{softbg}{HTML}{F8FAFC}
+
+% Exact plot box colors
+\definecolor{blueborder}{HTML}{2563EB}
+\definecolor{bluebg}{HTML}{EFF6FF}
+\definecolor{yellowborder}{HTML}{D97706}
+\definecolor{yellowbg}{HTML}{FFFBEB}
+\definecolor{redborder}{HTML}{DC2626}
+\definecolor{redbg}{HTML}{FEF2F2}
+\definecolor{redtext}{HTML}{7F1D1D}
+\definecolor{greenborder}{HTML}{059669}
+\definecolor{greenbg}{HTML}{ECFDF5}
+\definecolor{pinkstar}{HTML}{FF2D55}
+\definecolor{orangebar}{HTML}{EA580C}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blueborder,
+  urlcolor=blueborder,
+  pdftitle={How to Read the Calibrated Summary Plot},
+  pdfauthor={CNVkit Purity & Ploidy Pipeline}
+}
+
+% Header & footer
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\color{muted}CNVkit Purity \& Ploidy Pipeline --- Visual Assessment Guide}
+\fancyhead[R]{\footnotesize\color{muted}\texttt{*\_calibrated\_summary.png}}
+\fancyfoot[C]{\footnotesize\color{muted}Page \thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{linegray}\leaders\hrule height \headrulewidth\hfill}}
+
+% Section styling
+\makeatletter
+\renewcommand{\section}[1]{%
+  \vspace{0.55em}%
+  {\large\bfseries\color{navy}#1}\par\nopagebreak\vspace{0.18em}%
+  {\color{blueborder}\hrule height 1.1pt}\par\nopagebreak\vspace{0.45em}%
+}
+\renewcommand{\subsection}[1]{%
+  \vspace{0.35em}%
+  {\normalsize\bfseries\color{slate}#1}\par\nopagebreak\vspace{0.2em}%
+}
+\makeatother
+
+% Reusable callout box using TikZ
+\newcommand{\calloutbox}[4]{%
+  % #1 = border color, #2 = bg color, #3 = title, #4 = body
+  \par\noindent
+  \begin{tikzpicture}
+    \node[
+      draw=#1,
+      fill=#2,
+      line width=1.1pt,
+      rounded corners=5pt,
+      inner sep=9pt,
+      text width=\dimexpr\textwidth-20pt\relax,
+      align=left
+    ] (box) {%
+      {\bfseries\color{#1}#3}\par\vspace{0.25em}%
+      {\small\color{navy}#4}%
+    };
+  \end{tikzpicture}\par\vspace{0.3em}
+}
+
+% Inline badge (uses \colorbox so it works cleanly inside TikZ callout boxes)
+\newcommand{\badge}[3]{%
+  % #1 = bg, #2 = text color, #3 = label
+  {\setlength{\fboxsep}{2.2pt}\colorbox{#1}{\textcolor{#2}{\scriptsize\bfseries #3}}}%
+}
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\begin{document}
+
+% ============================================================================
+% PAGE 1: TITLE BANNER, BIG PICTURE & VISUAL ANATOMY
+% ============================================================================
+\thispagestyle{empty}
+
+\noindent
+\begin{tikzpicture}
+  \node[
+    fill=navy,
+    rounded corners=8pt,
+    inner sep=16pt,
+    text width=\dimexpr\textwidth-32pt\relax,
+    align=left
+  ] {
+    {\color{blueborder}\footnotesize\bfseries USER GUIDE \quad|\quad NO MATH OR BIOINFORMATICS BACKGROUND REQUIRED}\\[0.35em]
+    {\color{white}\LARGE\bfseries How to Read the Calibrated Summary Plot}\\[0.35em]
+    {\color{linegray}\normalsize A practical, plain-English manual for reviewing tumor purity, ploidy, copy-number, and allele-balance quality control (\texttt{*\_calibrated\_summary.png})}
+  };
+\end{tikzpicture}
+
+\vspace{0.6em}
+
+\section{1. The Big Picture: What Is This Plot Telling You?}
+
+When we sequence a tumor biopsy, the sample is never 100\% pure cancer cells --- it is always a mixture of \textbf{tumor cells} and \textbf{normal healthy cells} (blood vessels, immune cells, connective tissue). On top of that, cancer cells often gain extra copies of chromosomes, lose copies, or even double their entire genome.
+
+Before we can trust downstream copy-number calls (such as gene deletions or amplifications), we must answer two core questions for every sample:
+\begin{enumerate}[leftmargin=1.4em, itemsep=2pt]
+  \item \textbf{Tumor Purity:} What percentage of the cells in the biopsy are actually cancer cells? \textit{(Example: Purity = 0.70 means 70\% cancer cells and 30\% normal cells.)}
+  \item \textbf{Tumor Ploidy:} On average, how many copies of each chromosome does a single cancer cell carry? \textit{(Normal human cells carry 2 copies --- one from each parent --- so normal ploidy is 2.0. A tumor that doubled its entire genome has ploidy around 3.5--4.0.)}
+\end{enumerate}
+
+The \textbf{Calibrated Summary Plot} stacks two views into a single image so you can judge at a glance whether the computer's Purity and Ploidy estimate matches the raw sequencing data.
+
+\section{2. Anatomy of the Combined Plot (6 Key Regions)}
+
+\begin{center}
+\begin{tikzpicture}[scale=0.96, every node/.style={font=\sffamily}]
+  % Outer frame
+  \draw[linegray, line width=1pt, rounded corners=6pt, fill=white] (0,0) rectangle (16.4,11.6);
+
+  % Top title bar
+  \fill[softbg, rounded corners=3pt] (0.25,10.95) rectangle (16.15,11.4);
+  \node[font=\scriptsize\bfseries, color=navy] at (8.2,11.17) {Sample ID [Pass 1 / Pass 2 LOH-Rescue]  |  Purity  |  Ploidy  |  Sex  |  Method (TO/TN)};
+
+  % TOP HALF label
+  \node[anchor=west, font=\scriptsize\bfseries, color=blueborder] at (0.3,10.65) {TOP HALF: Purity \& Ploidy Search + QC Diagnostics};
+
+  % Box 1: 2D Heatmap
+  \fill[navy!85, rounded corners=4pt] (0.35,5.9) rectangle (8.3,10.4);
+  % Faux valley contours
+  \fill[blueborder!55, opacity=0.7] (2.4,8.2) ellipse (1.5 and 0.9);
+  \fill[cyan!40, opacity=0.6] (2.4,8.2) ellipse (0.8 and 0.45);
+  \fill[yellowborder!60, opacity=0.4] (6.3,7.3) ellipse (1.2 and 0.7);
+  \draw[white, dashed, line width=0.8pt] (0.45,8.2) -- (8.2,8.2);
+  \node[star, star points=5, star point ratio=2.2, fill=pinkstar, draw=white, line width=0.7pt, minimum size=10pt, inner sep=0pt] at (2.4,8.2) {};
+  \node[circle, fill=cyan, draw=white, inner sep=2pt] at (5.6,7.4) {};
+  \node[circle, fill=yellowborder, draw=white, inner sep=2pt] at (3.2,7.1) {};
+  \node[font=\scriptsize\bfseries, color=white] at (4.3,10.05) {2D Grid Search Surface (Ploidy vs. Purity)};
+  \node[font=\tiny, color=linegray] at (4.3,6.15) {Horizontal axis: Ploidy ($\psi$) \quad|\quad Vertical axis: Purity ($p$)};
+  \node[circle, fill=pinkstar, text=white, font=\scriptsize\bfseries, inner sep=2pt] at (0.8,9.95) {1};
+
+  % Box 2: Diagnostics card
+  \fill[bluebg, draw=blueborder, line width=1pt, rounded corners=4pt] (8.6,7.75) rectangle (16.05,10.4);
+  \node[anchor=north west, font=\scriptsize\bfseries, color=navy, align=left] at (9.15,10.25) {Diagnostics Box (Blue / Yellow / Red)\\[-1pt]
+    \tiny\color{slate}Selected Purity, Ploidy, f\_DNA, Sex, Method\\[-2pt]
+    \tiny\color{slate}LOH-Rescue, Aberrant \%, Noise, Seg, Variants\\[-2pt]
+    \tiny\color{slate}Anchors, SomPeak, and Warnings (if Red)};
+  \node[circle, fill=blueborder, text=white, font=\scriptsize\bfseries, inner sep=2pt] at (8.9,10.05) {2};
+
+  % Box 3: Legend + Candidate Table
+  \fill[softbg, draw=linegray, line width=0.9pt, rounded corners=4pt] (8.6,5.9) rectangle (16.05,7.55);
+  \node[anchor=north west, font=\scriptsize\bfseries, color=navy, align=left] at (9.15,7.42) {Legend \& Top-5 Candidate Table\\[-1pt]
+    \tiny\color{slate}\#1 (highlighted pink) vs. alternatives \#2--\#5\\[-2pt]
+    \tiny\color{slate}Columns: Rank, Purity, Ploidy, Grid L, Comb L, AncImp};
+  \node[circle, fill=slate, text=white, font=\scriptsize\bfseries, inner sep=2pt] at (8.9,7.22) {3};
+
+  % Divider line
+  \draw[linegray, line width=1.2pt] (0.5,5.55) -- (15.9,5.55);
+
+  % BOTTOM HALF label
+  \node[anchor=west, font=\scriptsize\bfseries, color=orangebar] at (0.3,5.2) {BOTTOM HALF: Calibrated Genome-Wide Copy Ratio \& Allele Balance (Chromosomes 1--22, X, Y)};
+
+  % Box 4: Copy Ratio track
+  \fill[softbg, draw=linegray, line width=0.9pt, rounded corners=4pt] (0.35,2.75) rectangle (16.05,4.95);
+  \draw[muted, dashed, line width=0.6pt] (0.55,3.85) -- (15.85,3.85);
+  \node[anchor=west, font=\tiny, color=muted] at (0.55,4.03) {log2 = 0 (neutral baseline)};
+  % Faux orange segments
+  \draw[orangebar, line width=2pt] (1.1,3.85) -- (3.8,3.85);
+  \draw[orangebar, line width=2pt] (3.9,4.35) -- (6.2,4.35);
+  \draw[orangebar, line width=2pt] (6.3,3.30) -- (8.8,3.30);
+  \draw[orangebar, line width=2pt] (8.9,3.85) -- (13.3,3.85);
+  \draw[orangebar, line width=2pt] (13.5,3.15) -- (14.9,3.15);
+  \draw[orangebar, line width=2pt] (15.05,3.85) -- (15.75,3.85);
+  \node[font=\tiny\bfseries, color=orangebar] at (5.05,4.60) {Gain};
+  \node[font=\tiny\bfseries, color=orangebar] at (7.55,3.05) {Deletion};
+  \node[font=\tiny\bfseries, color=slate] at (14.2,2.92) {chrX};
+  \node[font=\tiny\bfseries, color=slate] at (15.4,4.10) {chrY};
+  \node[anchor=north east, font=\scriptsize\bfseries, color=navy] at (15.9,4.85) {Copy Ratio (log2)};
+  \node[circle, fill=orangebar, text=white, font=\scriptsize\bfseries, inner sep=2pt] at (0.75,4.6) {4};
+
+  % Box 5: BAF track
+  \fill[softbg, draw=linegray, line width=0.9pt, rounded corners=4pt] (0.35,0.35) rectangle (16.05,2.5);
+  \draw[muted, dashed, line width=0.6pt] (0.55,1.42) -- (15.85,1.42);
+  \node[anchor=west, font=\tiny, color=muted] at (0.55,1.60) {BAF = 0.5 (balanced 1:1)};
+  % Balanced vs split orange bars
+  \draw[orangebar, line width=2pt] (1.1,1.42) -- (3.8,1.42);
+  \draw[orangebar, line width=2pt] (3.9,1.82) -- (6.2,1.82);
+  \draw[orangebar, line width=2pt] (3.9,1.02) -- (6.2,1.02);
+  \draw[orangebar, line width=2pt] (6.3,2.10) -- (8.8,2.10);
+  \draw[orangebar, line width=2pt] (6.3,0.74) -- (8.8,0.74);
+  \draw[orangebar, line width=2pt] (8.9,1.42) -- (11.1,1.42);
+  \draw[orangebar, line width=2pt] (11.2,1.98) -- (13.3,1.98);
+  \draw[orangebar, line width=2pt] (11.2,0.86) -- (13.3,0.86);
+  \node[font=\tiny\bfseries, color=orangebar, fill=softbg, inner sep=1.5pt] at (12.25,1.42) {CN-LOH (flat log2, split BAF)};
+  \node[anchor=north east, font=\scriptsize\bfseries, color=navy] at (15.9,2.44) {B-Allele Frequency (BAF)};
+  \node[circle, fill=greenborder, text=white, font=\scriptsize\bfseries, inner sep=2pt] at (0.75,2.15) {5};
+  \node[circle, fill=navy, text=white, font=\scriptsize\bfseries, inner sep=2pt] at (15.65,0.65) {6};
+\end{tikzpicture}
+\end{center}
+
+\vspace{-0.3em}
+\begin{footnotesize}
+\textbf{Quick Map:} \badge{pinkstar}{white}{1} 2D Grid Search map of candidate Purity/Ploidy pairs; \badge{blueborder}{white}{2} Color-coded Diagnostics Box (start here!); \badge{slate}{white}{3} Ranked Top-5 Candidate Solutions table; \badge{orangebar}{white}{4} Genome-wide Copy Ratio (\texttt{log2}); \badge{greenborder}{white}{5} Genome-wide Allele Balance (\texttt{BAF}); \badge{navy}{white}{6} Sex chromosomes (\texttt{chrX} \& \texttt{chrY}) on the far right.
+\end{footnotesize}
+
+% ============================================================================
+% PAGE 2: TOP HALF - 2D HEATMAP & CANDIDATE TABLE
+% ============================================================================
+\newpage
+
+\section{3. Reading the Top-Left: The 2D Purity \& Ploidy Search Map}
+
+Think of the top-left panel like a \textbf{topographic weather map} where the computer tested thousands of combinations of \textbf{Ploidy} (left-to-right, from 1.6 to 6.0) and \textbf{Purity} (bottom-to-top, from 0.14 to 1.00).
+
+\begin{itemize}[leftmargin=1.4em, itemsep=3pt]
+  \item \textbf{Dark purple / deep blue ``valleys''} = combinations of Purity and Ploidy that fit the sample's copy-number and allele-balance data \textbf{very well} (low error).
+  \item \textbf{Green / bright yellow ``hills''} = combinations that fit \textbf{poorly} (high error).
+  \item \textbf{Red Star (\texttt{\#1 Selected}):} The winning Purity and Ploidy chosen by the pipeline. Ideally, it sits cleanly inside a \textbf{sharp, deep dark valley}.
+  \item \textbf{Colored Circles (\texttt{\#2}--\texttt{\#5}):} The next-best alternative solutions found in other valleys. Often, a tumor has a ``diploid valley'' (Ploidy $\approx 2$) and a ``doubled valley'' (Ploidy $\approx 4$). Showing \texttt{\#2}--\texttt{\#5} lets you see if there is a close runner-up.
+  \item \textbf{Dashed White Horizontal Line (\texttt{Somatic peak}):} An independent purity estimate derived solely from cancer mutations (somatic SNVs). When the Red Star sits near this dashed line, two independent lines of evidence agree!
+\end{itemize}
+
+\calloutbox{blueborder}{bluebg}{How to Spot a Confident vs. Uncertain Map}{
+\textbf{Confident fit:} One tight, dark valley with \texttt{\#1} right in the center, and \texttt{\#2}--\texttt{\#5} clearly worse (higher loss in the table).\\
+\textbf{Uncertain / ambiguous fit:} A long, smeared dark streak stretching vertically across many purities (meaning the genome is too flat to pin down purity from copy-number alone), or two equally dark valleys (e.g., Ploidy 2.0 vs. Ploidy 3.8) with very similar scores.
+}
+
+\section{4. Reading the Top-Right: The Candidate Solutions Table}
+
+Directly below the diagnostics box is the \textbf{Top Ranked Candidate Solutions} table. Row \texttt{\#1} (shaded light pink) is the selected solution; rows \texttt{\#2}--\texttt{\#5} are the runner-up candidates.
+
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{L{2.3cm} Y L{4.2cm}}
+\toprule
+\textbf{Column} & \textbf{Plain-English Meaning} & \textbf{What to Look For} \\
+\midrule
+\textbf{Rank} & Ranking from \texttt{\#1} (selected) to \texttt{\#5} (5th best). & \texttt{\#1} is used to calibrate the genome plot below. \\
+\addlinespace[3pt]
+\textbf{Purity} & Estimated fraction of cancer cells (0.00 to 1.00). & Multiply by 100 for percentage (e.g., \texttt{0.680} = 68\% tumor). \\
+\addlinespace[3pt]
+\textbf{Ploidy} & Average chromosome copies per cancer cell. & Most lymphomas/DLBCL are near \texttt{2.00} (diploid). Values \texttt{>2.60} mean whole-genome doubling (WGD) or triploidy. \\
+\addlinespace[3pt]
+\textbf{Grid L} & \textit{Grid Loss} --- how well this Purity/Ploidy fits the Copy Ratio + BAF tracks alone. \textbf{Lower is better.} & If \texttt{\#1} says \texttt{fallback}, the genome was too flat for the grid and purity came from somatic mutations instead. \\
+\addlinespace[3pt]
+\textbf{Comb L} & \textit{Combined Loss} --- Grid Loss plus agreement with cancer mutations (somatic SNVs and driver genes). \textbf{Lower is better.} & A big gap between \texttt{\#1} and \texttt{\#2} means a clear winner. Nearly identical values mean a close tie worth eyeballing. \\
+\addlinespace[3pt]
+\textbf{AncImp} & \textit{Anchor Impossible Fraction} --- fraction of known cancer-gene mutations (e.g., \textit{MYD88}, \textit{CD79B}, \textit{TP53}) whose allele frequency is mathematically impossible under this solution. & \textbf{Lower is better (ideally 0.00--0.15).} High values (e.g., \texttt{>=0.50}) mean the estimated purity is probably too low! \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+% ============================================================================
+% PAGE 3: TRAFFIC-LIGHT SYSTEM & ALL 7 QC WARNINGS
+% ============================================================================
+\newpage
+
+\section{5. The Traffic-Light Diagnostics Box (Start Here!)}
+
+The color of the Diagnostics Box in the upper-right corner gives you an immediate triage verdict:
+
+\calloutbox{blueborder}{bluebg}{\badge{blueborder}{white}{BLUE BOX} \quad Standard Fit --- No Warnings Triggered}{
+\textbf{What it means:} The genome had enough copy-number and/or allele-balance changes for the main 2D grid model to work cleanly, and all automated quality checks passed.\\
+\textbf{Recommended action:} Do a quick 10-second visual sanity check of the bottom genome plot (confirm the orange lines sit cleanly on the grey dots and sex chromosomes match clinical sex). Almost always ready to \textbf{accept}.
+}
+
+\calloutbox{yellowborder}{yellowbg}{\badge{yellowborder}{white}{YELLOW / AMBER BOX} \quad Fallback Method Used --- No Red Warnings}{
+\textbf{What it means:} The tumor genome is very quiet/flat (few large chromosome gains or losses), so the 2D copy-number grid could not pin down purity on its own. Instead, the pipeline cleanly fell back to an alternative method --- most commonly \texttt{SOMATIC\_PEAK} (estimating purity from mutation frequencies) or \texttt{CNLOH\_ONLY} (using copy-neutral LOH bands).\\
+\textbf{Recommended action:} Check the \texttt{SomPeak} line (look for a solid \texttt{n} of clonal mutations and high \texttt{$\Delta$BIC}) and verify that the bottom plot truly looks flat. Usually \textbf{acceptable}, just keep in mind purity came from mutations rather than CNVs.
+}
+
+\calloutbox{redborder}{redbg}{\badge{redborder}{white}{RED BOX [MANUAL REVIEW]} \quad One or More Quality Warnings Triggered}{
+\textbf{What it means:} Something unusual happened --- such as a non-diploid genome, high FFPE noise, conflicting mutation evidence, or a completely silent genome. \textbf{Red does not automatically mean the call is wrong!} For example, genuine tetraploid (WGD) tumors always turn red so a human verifies them.\\
+\textbf{Recommended action:} Read the \texttt{Warnings:} line at the bottom of the red box, look up that exact warning in the table below, and compare \texttt{\#1} against candidates \texttt{\#2}--\texttt{\#5}.
+}
+
+\section{6. Every Possible Red Warning Explained (\texttt{Warnings:} Line)}
+
+\begin{center}
+\footnotesize
+\begin{tabularx}{\textwidth}{L{3.5cm} L{5.4cm} Y}
+\toprule
+\textbf{Warning Text on Plot} & \textbf{What Triggered It (Plain English)} & \textbf{Recommended Action} \\
+\midrule
+\texttt{Non-diploid ploidy (...)} & Selected ploidy is \texttt{>2.60} (triploid/tetraploid) or \texttt{<1.60} (haploid). & Check the bottom plot: real WGD tumors have crisp multi-level copy steps and 3:1 / 2:1 BAF bands. If the genome looks mostly flat, check if a diploid runner-up (\texttt{\#2}--\texttt{\#5}) fits better. \\
+\addlinespace[4pt]
+\texttt{Quiet genome (CNV purity unidentifiable)} & Less than 2\% of the genome has any CNV or BAF split, and no somatic peak could rescue purity. & Purity cannot be reliably measured from this sample. Flag as unidentifiable / low-confidence; do not trust purity-dependent downstream scores. \\
+\addlinespace[4pt]
+\texttt{Low purity conflicts w/ anchors (AncImp=...)} & Estimated purity is very low ($\le 0.20$), yet $\ge 50\%$ of known cancer-driver mutations have allele frequencies too high to be possible at that purity. & Purity is likely underestimated (or a quiet genome defaulted low). Check \texttt{\#2}--\texttt{\#5} for a higher-purity solution with low \texttt{AncImp}, or review manually. \\
+\addlinespace[4pt]
+\texttt{Somatic overrode better CN+BAF fit} & Cancer mutations pulled \texttt{\#1} away from the best Copy Ratio + BAF fit (Grid Loss $> 1.5\times$ worse than best grid match). & Compare \texttt{\#1} vs. the lowest-\texttt{Grid L} candidate in the table. In tumor-only FFPE, private germline SNPs can occasionally mislead somatic scoring --- prefer the cleaner CN+BAF fit if they disagree. \\
+\addlinespace[4pt]
+\texttt{High FFPE seg noise (segs=...)} & Either $>250$ autosomal segments or high bin-to-bin FFPE scatter (\texttt{targ\_sd >= 0.23}). & Inspect the bottom plot for jagged ``sawtooth'' oversegmentation. If the orange lines look clean ($<150$ segments) because adaptive smoothing worked, this warning is harmless and can be accepted. \\
+\addlinespace[4pt]
+\texttt{BAF shifted (mu\_ref=...; consider recenter\_baf: true)} & Balanced germline SNPs sit off-center (away from 0.50 by $>0.015$, common in FFPE short-fragment capture) and \texttt{recenter\_baf} was turned off. & Enable \texttt{recenter\_baf: true} in the pipeline config and re-run so upper and lower BAF bands are centered symmetrically around 0.50. \\
+\addlinespace[4pt]
+\texttt{High f\_DNA=... (LOH rescue needed)} & Tumor DNA fraction is high ($\ge 0.65$) in tumor-only mode, so LOH BAF bands may be clipped near 0.05/0.95, and Pass 2 has not run. & Ensure \texttt{auto\_loh\_rescue: true} is enabled so Pass 2 automatically widens the germline filter and rescues LOH bands. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+% ============================================================================
+% PAGE 4: BOTTOM HALF - COPY RATIO, BAF & SEX CHROMOSOMES
+% ============================================================================
+\newpage
+
+\section{7. Reading the Bottom Half: Copy Ratio \& BAF Tracks}
+
+The bottom half shows the entire genome laid out left-to-right from \textbf{Chromosome 1} through \textbf{Chromosome 22}, followed by the sex chromosomes \textbf{X} and \textbf{Y}.
+
+\subsection{Track A (Upper): Copy Ratio (\texttt{log2})}
+\begin{itemize}[leftmargin=1.4em, itemsep=2pt]
+  \item \textbf{Grey dots} are raw DNA coverage measurements across small regions of each chromosome. Tight, narrow clouds mean clean sequencing; wide, fuzzy clouds mean noisy FFPE DNA.
+  \item \textbf{Orange horizontal lines} are the pipeline's smoothed \textbf{segments} --- regions judged to share the same copy number.
+  \item \textbf{The \texttt{0.0} line} is the neutral baseline (2 copies in a diploid tumor). Orange bars \textbf{above 0} are \textbf{gains/amplifications}; orange bars \textbf{below 0} are \textbf{deletions}. Deep drops far below \texttt{-1.5} indicate \textbf{homozygous deletions} (both copies lost, e.g., \textit{CDKN2A} on chr9p).
+\end{itemize}
+
+\subsection{Track B (Lower): B-Allele Frequency (\texttt{BAF})}
+\begin{itemize}[leftmargin=1.4em, itemsep=2pt]
+  \item Everyone inherits two versions of each chromosome (one from mother, one from father). At positions where those two copies differ (\textbf{germline hetSNPs}), a normal cell has a \textbf{50/50 split} --- so the grey dots form a \textbf{single band around \texttt{0.50}}.
+  \item When a tumor loses one parent's chromosome or gains extra copies of one parent's chromosome, the 50/50 balance breaks and the dots \textbf{split into two mirrored bands} (one above 0.5, one below 0.5).
+  \item \textbf{Purity rule of thumb:} The \textbf{wider the split} between the two BAF bands in a deletion or CN-LOH region, the \textbf{higher the tumor purity}. (At 20\% purity, bands barely separate to 0.40/0.60; at 80\% purity, bands push far apart to 0.10/0.90!)
+\end{itemize}
+
+\subsection{Visual Cheat Sheet: Matching Copy Ratio + BAF Together}
+
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{L{3.1cm} L{2.7cm} L{3.6cm} Y}
+\toprule
+\textbf{Biological Event} & \textbf{Copy Ratio (\texttt{log2})} & \textbf{Allele Balance (\texttt{BAF})} & \textbf{Plain-English Meaning} \\
+\midrule
+\textbf{Normal Diploid (1+1)} & Flat at \texttt{0.0} & Single band at \texttt{0.50} & One maternal + one paternal copy. Unchanged. \\
+\addlinespace[3pt]
+\textbf{Heterozygous Deletion (1+0)} & Drops below \texttt{0.0} & Splits into 2 wide bands & One parental copy was lost; only 1 copy remains. \\
+\addlinespace[3pt]
+\textbf{Homozygous Deletion (0+0)} & Sharp deep drop ($\ll -1$) & Sparse/noisy or missing & Both copies lost in tumor cells (only normal DNA remains). \\
+\addlinespace[3pt]
+\textbf{Single-Copy Gain (2+1)} & Rises above \texttt{0.0} & Splits into 2 moderate bands & One parental copy duplicated (3 total copies, 2:1 ratio). \\
+\addlinespace[3pt]
+\textbf{Copy-Neutral LOH (2+0)} & \textbf{Flat at \texttt{0.0}} & \textbf{Splits into 2 wide bands!} & Lost one parent's copy and duplicated the other (still 2 copies total, so \texttt{log2} looks flat!). \\
+\addlinespace[3pt]
+\textbf{Balanced Doubling (2+2)} & Flat at \texttt{0.0} (if whole genome doubled) & Single band at \texttt{0.50} & Both parental copies doubled equally; looks flat unless other chromosomes have 3:1 or 2:1 states. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\calloutbox{yellowborder}{yellowbg}{Important Note on Sex Chromosomes (\texttt{chrX} and \texttt{chrY}) --- Do Not Misread \texttt{chrY}!}{
+\textbf{In Females (\texttt{XX}):} \texttt{chrX} sits near \texttt{log2 = 0.0} (2 copies) with a normal BAF band at \texttt{0.50}; \texttt{chrY} has almost no reads and drops far below \texttt{-2.0}.\\
+\textbf{In Males (\texttt{XY}):} \texttt{chrX} sits near \texttt{log2 = -1.0} (1 copy compared to a 2-copy reference baseline) with no heterozygous BAF band. \textbf{However, \texttt{chrY} sits near \texttt{log2 = 0.0}} because CNVkit normalizes \texttt{chrY} against a \textbf{1-copy male baseline}, not a 2-copy baseline. \textbf{A \texttt{chrY} line around \texttt{0.0} in a male is normal \texttt{CN = 1}, NOT an amplification!}
+}
+
+% ============================================================================
+% PAGE 5: 60-SECOND WORKFLOW & DECISION FLOWCHART
+% ============================================================================
+\newpage
+
+\section{8. Your 60-Second Sample Review Workflow}
+
+Follow this simple top-to-bottom decision flow whenever you open a new \texttt{*\_calibrated\_summary.png}:
+
+\begin{center}
+\begin{tikzpicture}[
+  node distance=0.65cm and 0.9cm,
+  box/.style={draw=navy, fill=softbg, rounded corners=5pt, line width=0.9pt, text width=4.4cm, align=center, inner sep=6pt, font=\footnotesize},
+  bluebox/.style={draw=blueborder, fill=bluebg, rounded corners=5pt, line width=1pt, text width=4.1cm, align=center, inner sep=6pt, font=\footnotesize},
+  yellowbox/.style={draw=yellowborder, fill=yellowbg, rounded corners=5pt, line width=1pt, text width=4.1cm, align=center, inner sep=6pt, font=\footnotesize},
+  redbox/.style={draw=redborder, fill=redbg, rounded corners=5pt, line width=1pt, text width=4.1cm, align=center, inner sep=6pt, font=\footnotesize},
+  action/.style={draw=greenborder, fill=greenbg, rounded corners=5pt, line width=1pt, text width=4.1cm, align=center, inner sep=6pt, font=\footnotesize},
+  arr/.style={-{Stealth[length=2.4mm]}, line width=0.9pt, color=slate}
+]
+  \node[box, text width=11cm, fill=navy, text=white] (start) {\textbf{STEP 1: Check the Diagnostics Box Color (Top-Right)}};
+
+  \node[bluebox, below left=0.85cm and -2.2cm of start] (blue) {\textbf{BLUE BOX}\\Standard fit, 0 warnings};
+  \node[yellowbox, below=0.85cm of start] (yellow) {\textbf{YELLOW BOX}\\Fallback (\texttt{SomPeak} / \texttt{CNLOH})};
+  \node[redbox, below right=0.85cm and -2.2cm of start] (red) {\textbf{RED BOX}\\{\color{redtext}\texttt{[MANUAL REVIEW]}}};
+
+  \node[box, below=0.75cm of blue, text width=4.1cm] (b2) {\textbf{STEP 2 (Quick Check)}\\Confirm orange segments match grey dots \& sex matches clinical records.};
+  \node[box, below=0.75cm of yellow, text width=4.1cm] (y2) {\textbf{STEP 2 (Fallback Check)}\\Confirm bottom plot is truly flat \& \texttt{SomPeak} has solid \texttt{n} and \texttt{$\Delta$BIC}.};
+  \node[box, below=0.75cm of red, text width=4.1cm] (r2) {\textbf{STEP 2 (Inspect Warning)}\\Read \texttt{Warnings:} line. Compare \texttt{\#1} vs. \texttt{\#2}--\texttt{\#5} (\texttt{Grid L}, \texttt{Comb L}, \texttt{AncImp}).};
+
+  \node[action, below=0.75cm of b2] (b3) {\textbf{ACCEPT}\\Ready for downstream CNV / GISTIC analysis.};
+  \node[action, below=0.75cm of y2, draw=yellowborder, fill=yellowbg] (y3) {\textbf{ACCEPT (with note)}\\Purity is mutation-derived; genome is quiet.};
+  \node[box, below=0.75cm of r2, text width=4.1cm, draw=redborder, fill=white] (r3) {\textbf{DECIDE:}\\$\bullet$ Real WGD or harmless noise? \textbf{Accept.}\\$\bullet$ Better \texttt{\#2}--\texttt{\#5} fit? \textbf{Override.}\\$\bullet$ Silent / noisy? \textbf{Exclude/Flag.}};
+
+  \draw[arr] (start.south) -- ++(0,-0.28) -| (blue.north);
+  \draw[arr] (start.south) -- (yellow.north);
+  \draw[arr] (start.south) -- ++(0,-0.28) -| (red.north);
+
+  \draw[arr] (blue) -- (b2);
+  \draw[arr] (yellow) -- (y2);
+  \draw[arr] (red) -- (r2);
+
+  \draw[arr] (b2) -- (b3);
+  \draw[arr] (y2) -- (y3);
+  \draw[arr] (r2) -- (r3);
+\end{tikzpicture}
+\end{center}
+
+\section{9. Six Practical Checks Every Reviewer Should Know}
+
+\begin{enumerate}[leftmargin=1.4em, itemsep=3.5pt]
+  \item \textbf{Do the Copy Ratio and BAF tracks tell the same story?} If an entire chromosome arm drops below \texttt{0.0} (deletion), you should see the BAF dots split into two bands directly underneath it. If the BAF stays at a single band at \texttt{0.50} while \texttt{log2} waves gently up and down, that wave is likely \textbf{FFPE technical noise}, not a real copy-number change.
+  \item \textbf{Watch for ``impossible broad homdels'' (classic sign purity is too low!):} Real homozygous deletions (\texttt{cn = 0}, \texttt{log2 < -1.8}) are \textbf{tiny and focal} (a single gene or small locus like \textit{CDKN2A}). If a \textbf{large chromosome arm or 20--30 Mb block} plunges to \texttt{log2 $\approx$ -2.0} (called \texttt{cn = 0}), purity is almost certainly \textbf{underestimated} (often because subclonal deletions pulled the average purity down). Check the \texttt{Anchors} VAF median ($2 \times \text{med}$ estimates diploid purity) and inspect higher-purity candidates in \texttt{alternatives/} where that broad drop snaps back to a normal heterozygous deletion (\texttt{log2 $\approx$ -1.0}, \texttt{cn = 1}).
+  \item \textbf{Check if \texttt{LOH-Resc: TRIGGERED} ran Pass 2:} In \textbf{Tumor-Only (TO)} samples with high purity ($f_{\text{DNA}} \ge 0.65$), strong LOH bands get pushed close to 0.0 and 1.0 and can accidentally be filtered out in Pass 1. When \texttt{Pass 2 LOH-Rescue} appears in the title, the pipeline automatically widened the filter to recover those bands --- this is a \textit{good} sign!
+  \item \textbf{Verify Sex against clinical metadata:} If a known male patient is called \texttt{Female}, check \texttt{chrY} --- some older male patients have genuine \textit{somatic loss of chromosome Y} in their tumor, which makes \texttt{chrY} drop while \texttt{chrX} stays at \texttt{-1.0}.
+  \item \textbf{Watch out for Tumor-Only FFPE quirks:} Formalin-fixed paraffin-embedded (FFPE) samples have shorter, damaged DNA fragments. This causes wider grey dot clouds (higher \texttt{targ\_sd}) and slight downward BAF drift (\texttt{$\mu_{\text{ref}} < 0.50$}). That is why our pipeline uses adaptive smoothing (\texttt{undoTCN}) and optional BAF recentering (\texttt{recenter\_baf}).
+  \item \textbf{When to override \texttt{\#1} with a runner-up (\texttt{\#2}--\texttt{\#5}):} Only override if (a) \texttt{\#1} has a red warning or an impossible broad \texttt{cn = 0} deletion, AND (b) another candidate in the table (or \texttt{alternatives/}) clearly explains both the Copy Ratio steps and BAF splits better with lower \texttt{AncImp} and a plausible ploidy. Never override a clean Blue fit without strong biological evidence.
+\end{enumerate}
+
+% ============================================================================
+% PAGES 6-7: COMPLETE PLAIN-ENGLISH GLOSSARY
+% ============================================================================
+\newpage
+
+\section{10. Complete Plain-English Glossary of Every Term on the Plot}
+
+Every label, number, and abbreviation printed anywhere on \texttt{*\_calibrated\_summary.png} is defined below in everyday language.
+
+\subsection{A. Header \& Selected Solution Fields}
+\begin{center}
+\footnotesize
+\begin{tabularx}{\textwidth}{L{3.2cm} Y L{3.8cm}}
+\toprule
+\textbf{Term / Label} & \textbf{Plain-English Definition} & \textbf{Typical / Good Values} \\
+\midrule
+\texttt{Purity} ($p$) & Fraction of cells in the sequenced biopsy that are cancer cells (the rest are normal healthy cells). & \texttt{0.20--0.95} (below \texttt{0.20} is very hard to call accurately). \\
+\addlinespace[3pt]
+\texttt{f\_DNA} & \textit{Effective Tumor DNA Fraction.} Because a tetraploid cancer cell has twice as much DNA as a normal cell, \texttt{f\_DNA} measures the share of \textit{DNA molecules} coming from tumor cells. Equals Purity for diploid tumors, higher for WGD tumors. & \texttt{$\ge 0.65$} triggers Pass 2 LOH-Rescue in tumor-only mode. \\
+\addlinespace[3pt]
+\texttt{Ploidy} ($\psi$) & Average number of chromosome copies per cancer cell (normal human cells = \texttt{2.00}). & \texttt{1.80--2.30} (diploid); \texttt{3.20--4.20} (whole-genome doubled). \\
+\addlinespace[3pt]
+\texttt{Sex} & Biological sex inferred from \texttt{chrX} and \texttt{chrY} coverage (\texttt{Male} or \texttt{Female}). & Should match clinical records (except rare male loss of Y). \\
+\addlinespace[3pt]
+\texttt{(TO)} vs. \texttt{(TN)} & \textbf{TO} = \textit{Tumor-Only} (no matched normal blood/tissue sequenced); \textbf{TN} = \textit{Tumor-Normal} (matched normal available). & TO relies on population databases and extra safeguards for germline SNPs. \\
+\addlinespace[3pt]
+\texttt{Pass 1} / \texttt{Pass 2 LOH-Rescue} & In high-purity TO samples, Pass 2 automatically re-runs with a wider germline filter so extreme LOH bands (near 0.05/0.95) are not lost. & Appears in the top title when two-pass rescue is enabled. \\
+\addlinespace[3pt]
+\texttt{LOH-Resc} & Shows whether Pass 2 LOH-Rescue was triggered (\texttt{TRIGGERED}) and why (\texttt{f\_DNA>=0.65} or \texttt{anchor\_clipped\_loh}), or \texttt{No}. & Informational; ensures high-purity LOH is captured. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{B. Estimation Methods (\texttt{Method:} Line)}
+\begin{center}
+\footnotesize
+\begin{tabularx}{\textwidth}{L{3.5cm} Y L{2.3cm}}
+\toprule
+\textbf{Method Name} & \textbf{How Purity \& Ploidy Were Determined} & \textbf{Box Color*} \\
+\midrule
+\texttt{CN\_BAF\_GRID} & Main method: Copy Ratio + BAF 2D grid search cleanly found the best fit. & Blue \\
+\addlinespace[2pt]
+\texttt{CN\_BAF\_GRID+SOMATIC} & Main 2D grid search plus cancer mutation (somatic SNV) frequencies broke a tie or refined the best fit. & Blue \\
+\addlinespace[2pt]
+\texttt{CNLOH\_ONLY} & Copy Ratio was mostly flat, so purity was inferred from copy-neutral LOH bands in the BAF track. & Yellow \\
+\addlinespace[2pt]
+\texttt{SOMATIC\_PEAK} & Genome was too flat for CNVs, so purity was estimated from the main cluster of clonal cancer mutations (assuming diploid ploidy 2.0). & Yellow \\
+\addlinespace[2pt]
+\texttt{DRIVER\_ANCHOR} & Genome was flat and no genome-wide mutation peak formed, so purity was rescued from mutations in known cancer driver genes. & Yellow \\
+\addlinespace[2pt]
+\texttt{LOW\_ABERRATION\_GRID} & Very few CNVs (2--4\% of genome) and no mutation rescue; grid estimate has wide uncertainty. & Yellow \\
+\addlinespace[2pt]
+\texttt{UNIDENTIFIABLE\_SILENT} & Almost completely flat genome ($<2\%$ aberrant) with no usable mutation peak; purity cannot be determined. & Red \\
+\bottomrule
+\end{tabularx}
+\end{center}
+\vspace{-0.4em}
+{\scriptsize\color{muted}*Any method turns \textbf{Red} if one or more QC warnings are also triggered.}
+
+\subsection{C. Genome, Noise \& Segmentation Diagnostics}
+\begin{center}
+\footnotesize
+\begin{tabularx}{\textwidth}{L{3.2cm} Y L{3.8cm}}
+\toprule
+\textbf{Term / Label} & \textbf{Plain-English Definition} & \textbf{Typical / Good Values} \\
+\midrule
+\texttt{Aberrant: CN / BAF / Any} & Percentage of the genome showing copy-number changes (\texttt{CN}), allele-balance splits (\texttt{BAF}), or either (\texttt{Any}). & \texttt{Any >= 10\%} gives strong CNV/BAF fits; \texttt{<4\%} triggers fallback. \\
+\addlinespace[3pt]
+\texttt{$\Delta$p} (Valley Width) & Uncertainty range of purity across the dark valley of the 2D heatmap. & \texttt{<0.15} = tightly pinned down; \texttt{>0.35} = wide uncertainty. \\
+\addlinespace[3pt]
+\texttt{$\sigma$(log2R)} & Overall spread (noise) of segment copy ratios around the fitted model. & \texttt{<0.10} clean; \texttt{>0.18} noisy FFPE. \\
+\addlinespace[3pt]
+\texttt{$\mu_{\text{ref}}$} & Observed center of balanced germline hetSNPs (theoretically \texttt{0.500}). Short FFPE fragments slightly favor the reference allele, shifting this down to \texttt{0.44--0.47} unless recentered. & \texttt{0.485--0.515} ideal (recentered). \\
+\addlinespace[3pt]
+\texttt{undoTCN} & Adaptive smoothing threshold used during segmentation. Higher values merge tiny noisy bumps into clean chromosome segments. & Automatically raised for noisy FFPE samples (\texttt{$\sim$2.0--5.5}). \\
+\addlinespace[3pt]
+\texttt{targ\_sd} & Short-range bin-to-bin jitter across target regions (measures FFPE DNA degradation noise). & \texttt{<0.18} clean; \texttt{$\ge 0.23$} noisy FFPE. \\
+\addlinespace[3pt]
+\texttt{wave50} & Medium-scale ``wavy'' coverage drift across 50-bin windows (often GC-content or FFPE capture waves). & \texttt{<0.06} flat; \texttt{>0.10} wavy. \\
+\addlinespace[3pt]
+\texttt{segs} & Total number of autosomal copy-number segments produced. & \texttt{50--180} healthy; \texttt{>250} suggests oversegmentation. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{D. Variant, Driver-Anchor \& Biological Terms}
+\begin{center}
+\footnotesize
+\begin{tabularx}{\textwidth}{L{3.2cm} Y L{3.8cm}}
+\toprule
+\textbf{Term / Label} & \textbf{Plain-English Definition} & \textbf{Typical / Good Values} \\
+\midrule
+\texttt{hetSNPs} & Common inherited genetic differences (heterozygous SNPs) used to draw the BAF track. & Several thousand to tens of thousands in WES. \\
+\addlinespace[3pt]
+\texttt{somatic SNVs} & Candidate cancer-specific point mutations (filtered to remove common inherited variants) used for \texttt{SomPeak}. & Tens to hundreds in WES. \\
+\addlinespace[3pt]
+\texttt{Anchors} & Mutations landing inside curated lymphoma/cancer driver genes (e.g., \textit{MYD88}, \textit{CD79B}, \textit{TP53}, \textit{BCL2}, \textit{CDKN2A}), reported with their VAF range (\texttt{min--max}, \texttt{med}, \texttt{IQR}). & In a diploid tumor, $2 \times \text{med}$ gives a quick purity sanity check against \texttt{SomPeak} and \texttt{\#1}. \\
+\addlinespace[3pt]
+\texttt{SomPeak} & Independent purity estimate from the main cluster of clonal cancer mutations, tagged \texttt{[overall SNVs]} or \texttt{[anchor genes]}. & \texttt{$\Delta$BIC > 10} and \texttt{n $\ge$ 15} = strong peak; \texttt{Not detected} = too few/noisy SNVs. \\
+\addlinespace[3pt]
+\texttt{$\Delta$BIC} & Statistical confidence score measuring how strongly a true clonal mutation peak stands out above background noise. & Higher is stronger (\texttt{>10} solid; \texttt{>50} very strong). \\
+\addlinespace[3pt]
+\texttt{LOH} / \texttt{CN-LOH} & \textit{Loss of Heterozygosity:} losing one parent's version of a chromosome region. In \textit{Copy-Neutral LOH}, the remaining parent's copy is duplicated so total copies stay at 2. & Visible as two wide BAF bands (with flat \texttt{log2} for CN-LOH). \\
+\addlinespace[3pt]
+\texttt{WGD} & \textit{Whole-Genome Doubling:} an event where a cancer cell doubles all of its chromosomes (ploidy jumps from $\sim 2$ to $\sim 3.5$--$4.0$). & Triggers the \texttt{Non-diploid ploidy} warning for visual confirmation. \\
+\addlinespace[3pt]
+\texttt{FFPE} & \textit{Formalin-Fixed Paraffin-Embedded} tissue preservation. Standard in pathology clinics, but breaks DNA into short fragments that increase sequencing noise. & Handled via adaptive \texttt{undoTCN}, \texttt{recenter\_baf}, and outlier dropping. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\vspace{0.5em}
+\calloutbox{blueborder}{bluebg}{How to Apply a Manual Purity \& Ploidy Override}{
+If visual review shows a runner-up (\texttt{\#2}--\texttt{\#5}) or custom purity/ploidy fits better than \texttt{\#1}, you have two options:
+\begin{enumerate}[leftmargin=1.4em, itemsep=2.5pt, topsep=3pt]
+  \item \textbf{Option A --- Instant Swap from \texttt{alternatives/} (no re-run needed):} Open \texttt{alternatives/*\_alternatives\_manifest.tsv}. If your chosen rank is listed and its \texttt{loh\_rescue\_note} column is empty, copy its 4 files (\texttt{*\_calibrated.cns}, \texttt{*\_calibrated.seg}, \texttt{*\_calibrated.png}, and \texttt{*.csv} $\rightarrow$ \texttt{purity\_ploidy\_optimiser/}) directly into the sample folder.
+  \item \textbf{Option B --- Custom Override via \texttt{config.yaml} (required for custom values or high-purity TO rescue):} Add \texttt{purity\_ploidy: "--purity 0.30 --ploidy 2.0"} to the sample's \texttt{config.yaml} (and \texttt{high\_purity: true} if it is a tumor-only sample with $f_{\text{DNA}} \ge 0.65$ that only ran Pass 1, or \texttt{sex: male} for somatic loss of \texttt{chrY}), then re-run Snakemake for that sample.
+\end{enumerate}
+}
+
+\vspace{0.3em}
+\calloutbox{greenborder}{greenbg}{Quick Reference: When Should You Escalate a Sample to a Bioinformatician?}{
+Most \textbf{Blue} and \textbf{Yellow} samples can be reviewed and accepted independently using this guide. Reach out to your bioinformatics team when you see any of the following:
+\begin{itemize}[leftmargin=1.4em, itemsep=2pt, topsep=3pt]
+  \item A \textbf{Red \texttt{[MANUAL REVIEW]}} box where \texttt{\#1} and a runner-up (\texttt{\#2}--\texttt{\#5}) have very different ploidies (e.g., 2.0 vs. 3.8) and you are unsure which fits the genome better.
+  \item A \textbf{Sex mismatch} against clinical records that is \textit{not} explained by a male somatic loss of \texttt{chrY} (could indicate a sample swap).
+  \item \textbf{Severe oversegmentation} (\texttt{segs > 250} with jagged orange ``sawtooth'' lines across every chromosome) or a \textbf{\texttt{BAF shifted}} warning where \texttt{recenter\_baf: true} was not enabled.
+  \item A sample flagged \textbf{\texttt{UNIDENTIFIABLE\_SILENT}} where you need to decide whether to exclude it from purity-dependent downstream analyses.
+\end{itemize}
+}
+
+\end{document}
