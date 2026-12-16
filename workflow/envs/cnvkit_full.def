@@ -1,0 +1,116 @@
+Bootstrap: docker
+From: condaforge/miniforge3:24.11.3-0
+
+%labels
+    Author sahays
+    Maintainer AG Ishaque / HALOS CNVkit Pipeline
+    Version 1.0.0-dnacopy-1.86.0.9001
+    Description Unified cnvkit-full + PSCBS + multiscale LOESS + patched Bioconductor DNAcopy (1.86.0.9001) container
+
+%help
+    Unified Apptainer/Singularity image for the HALOS CNVkit + Weighted WES PSCBS
+    + Multiscale Modal LOESS pipeline, with patched Bioconductor DNAcopy 1.86.0.9001
+    (fixing the 2009 wxperm and wtpermp Fortran bugs in src/changepoints-wtd.f)
+    compiled directly into the environment R library.
+
+    Build from the cnvKit repository root:
+        cd /path/to/cnvKit
+        apptainer build --fakeroot cnvkit_full_dnacopy_fix.sif workflow/envs/cnvkit_full.def
+
+    Run Snakemake inside the image (no --use-conda needed):
+        apptainer exec -B /dh-projects:/dh-projects,/applications:/applications \
+            cnvkit_full_dnacopy_fix.sif \
+            snakemake --cores 4 --configfile sample.yaml --snakefile /path/to/cnvKit/workflow/Snakefile
+
+%files
+    workflow/envs/cnvkit_full.yaml /opt/cnvkit/cnvkit_full.yaml
+    workflow/vendor/DNAcopy_1.86.0.9001.tar.gz /opt/cnvkit/DNAcopy_1.86.0.9001.tar.gz
+    workflow/vendor/PATCH_NOTES.md /opt/cnvkit/PATCH_NOTES.md
+
+%environment
+    export CONDA_PREFIX="/opt/conda/envs/cnvkit-full"
+    export CONDA_DEFAULT_ENV="cnvkit-full"
+    export PATH="/opt/conda/envs/cnvkit-full/bin:/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    export LC_ALL="C.UTF-8"
+    export LANG="C.UTF-8"
+    export MPLBACKEND="Agg"
+    export OPENBLAS_NUM_THREADS=1
+    export OMP_NUM_THREADS=1
+    export MKL_NUM_THREADS=1
+    export NUMEXPR_NUM_THREADS=1
+    export PYTHONWARNINGS="ignore::FutureWarning:google.api_core"
+
+%post
+    set -euxo pipefail
+
+    export LC_ALL="C.UTF-8"
+    export LANG="C.UTF-8"
+    export PATH="/opt/conda/bin:${PATH}"
+
+    # 1. Build unified cnvkit-full environment (including C/Fortran compilers, statsmodels, r-matrixstats)
+    mamba env create -y -f /opt/cnvkit/cnvkit_full.yaml
+
+    # Ensure pysam, pillow, and pyyaml are explicitly present for FASTA GC fallback & summary plotting
+    mamba install -y -n cnvkit-full -c conda-forge -c bioconda pysam pillow pyyaml
+
+    # 2. Compile and install patched DNAcopy 1.86.0.9001 directly into the env R library
+    #    so default .libPaths() serves the fixed Fortran binary read-only with zero runtime builds.
+    export PATH="/opt/conda/envs/cnvkit-full/bin:${PATH}"
+    R CMD INSTALL --no-multiarch \
+        -l /opt/conda/envs/cnvkit-full/lib/R/library \
+        /opt/cnvkit/DNAcopy_1.86.0.9001.tar.gz
+
+    # 3. Clean conda/mamba caches & temporary files to minimize final SIF size
+    mamba clean -afy
+    rm -rf /tmp/* /var/tmp/* /root/.cache
+
+%test
+    set -euo pipefail
+    export PATH="/opt/conda/envs/cnvkit-full/bin:${PATH}"
+
+    echo "=== Checking CLI binaries ==="
+    snakemake --version
+    cnvkit.py version
+    mosdepth --version
+    bedtools --version
+
+    echo "=== Checking Python dependencies ==="
+    python -c "
+import numpy, pandas, scipy, statsmodels, matplotlib, seaborn, pysam, yaml, cnvlib
+from PIL import Image, ImageDraw
+print('Python deps OK')
+"
+
+    echo "=== Checking R dependencies & patched DNAcopy >= 1.86.0.9001 canary ==="
+    Rscript --no-restore --no-environ -e '
+library(DNAcopy)
+library(PSCBS)
+library(matrixStats)
+library(future)
+
+ver <- as.character(packageVersion("DNAcopy"))
+cat("DNAcopy version:", ver, "from", find.package("DNAcopy"), "\n")
+if (utils::compareVersion(ver, "1.86.0.9001") < 0L) {
+    stop(paste("Expected patched DNAcopy >= 1.86.0.9001, got", ver))
+}
+
+# Synthetic WES bimodal-weight canary test (fails with 1 segment on buggy upstream DNAcopy):
+# 2000 bins alternating Target (w=0.95) and noisy Antitarget (w=0.08), arm shift + 7-bin -3.5 homdel
+set.seed(42)
+n <- 2000L
+is_at <- rep(c(rep(FALSE, 10), rep(TRUE, 10)), length.out = n)
+w <- ifelse(is_at, 0.08, 0.95)
+y <- rnorm(n, mean = ifelse(is_at, -0.15, 0.0), sd = 0.20 / sqrt(w))
+y[1:1200] <- y[1:1200] - 0.30
+y[901:907] <- -3.50
+w[901:907] <- 0.95
+cna <- CNA(y, rep("chr9", n), seq_len(n) * 10000L, data.type = "logratio", sampleid = "canary")
+seg <- segment(cna, weights = w, alpha = 0.009, min.width = 5, p.method = "hybrid", verbose = 0)
+cat("Canary segments found:", nrow(seg$output), "\n")
+has_homdel <- any(seg$output$seg.mean < -2.0 & seg$output$num.mark <= 15)
+if (!has_homdel) {
+    print(seg$output)
+    stop("Canary failed: patched DNAcopy did not recover the 7-bin -3.5 focal homdel!")
+}
+cat("Patched DNAcopy weighted CBS canary PASSED!\n")
+'

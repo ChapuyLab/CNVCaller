@@ -211,16 +211,30 @@ rule reference:
 
 
 # Step 4: Normalize tumour target + antitarget coverage against the reference to produce `.cnr`.
-# Supports starting directly here when `tumour_target_cnn`/`tumour_cnn` and `reference` are set.
+# In WES mode with `loess_denoise: true` (default), applies post-`fix` modal-masked multiscale
+# GC LOESS drift removal (Target-fitted local + 100 kb + 1 Mb, transferring 100 kb + 1 Mb onto
+# Antitargets) directly after `cnvkit.py fix`.
 rule fix:
     input:
         target_cnn=get_fix_target_cnn,
         antitarget_cnn=get_fix_antitarget_cnn,
         reference=get_fix_reference,
+        loess_script=workflow.basedir + "/scripts/denoise_cnr_loess.py" if loess_denoise else [],
+        gc_tracks=gc_tracks_file if (loess_denoise and gc_tracks_file) else [],
+        genome_fa=genome if (loess_denoise and (not gc_tracks_file) and genome) else [],
     output:
         cnr=wrkdir / "{sample}.cnr",
     params:
         no_edge="--no-edge" if wgs_mode else "",
+        loess_enabled="1" if loess_denoise else "0",
+        loess_mode=loess_mode,
+        loess_at_flag="--apply-broad-to-antitarget" if loess_apply_broad_to_antitarget else "",
+        gc_tracks_flag=lambda wc, input: (
+            "--fasta-gc-npz {}".format(input.gc_tracks) if input.gc_tracks else ""
+        ),
+        fasta_flag=lambda wc, input: (
+            "--fasta {}".format(input.genome_fa) if input.genome_fa else ""
+        ),
     conda:
         "../envs/cnvkit.yaml"
     group:
@@ -231,7 +245,27 @@ rule fix:
         mem_mb=4000,
         runtime=60,
     shell:
-        "cnvkit.py fix {input.target_cnn} {input.antitarget_cnn} {input.reference} "
-        "-o {output.cnr} "
-        "{params.no_edge} "
-        "> {log} 2>&1"
+        """
+        if [ "{params.loess_enabled}" = "1" ]; then
+            cnvkit.py fix {input.target_cnn} {input.antitarget_cnn} {input.reference} \
+                -o {output.cnr}.raw.tmp \
+                {params.no_edge} \
+                > {log} 2>&1
+            python {input.loess_script} \
+                --cnr-in {output.cnr}.raw.tmp \
+                --reference-cnn {input.reference} \
+                {params.gc_tracks_flag} \
+                {params.fasta_flag} \
+                --cnr-out {output.cnr} \
+                --mode {params.loess_mode} \
+                {params.loess_at_flag} \
+                --stats-json {output.cnr}.loess_stats.json \
+                >> {log} 2>&1
+            rm -f {output.cnr}.raw.tmp
+        else
+            cnvkit.py fix {input.target_cnn} {input.antitarget_cnn} {input.reference} \
+                -o {output.cnr} \
+                {params.no_edge} \
+                > {log} 2>&1
+        fi
+        """

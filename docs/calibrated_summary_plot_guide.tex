@@ -315,7 +315,7 @@ The color of the Diagnostics Box in the upper-right corner gives you an immediat
 \addlinespace[4pt]
 \texttt{Somatic overrode better CN+BAF fit} & Cancer mutations pulled \texttt{\#1} away from the best Copy Ratio + BAF fit (Grid Loss $> 1.5\times$ worse than best grid match). & Compare \texttt{\#1} vs. the lowest-\texttt{Grid L} candidate in the table. In tumor-only FFPE, private germline SNPs can occasionally mislead somatic scoring --- prefer the cleaner CN+BAF fit if they disagree. \\
 \addlinespace[4pt]
-\texttt{High FFPE seg noise (segs=...)} & Either $>250$ autosomal segments or high bin-to-bin FFPE scatter (\texttt{targ\_sd >= 0.23}). & Inspect the bottom plot for jagged ``sawtooth'' oversegmentation. If the orange lines look clean ($<150$ segments) because adaptive smoothing worked, this warning is harmless and can be accepted. \\
+\texttt{High seg noise (segs=...)} & Either $>250$ autosomal segments or high bin-to-bin FFPE scatter (\texttt{targ\_sd >= 0.23}). & Inspect the bottom plot for jagged ``sawtooth'' oversegmentation. If the orange lines look clean ($<150$ segments) because adaptive smoothing worked, this warning is harmless and can be accepted. \\
 \addlinespace[4pt]
 \texttt{BAF shifted (mu\_ref=...; consider recenter\_baf: true)} & Balanced germline SNPs sit off-center (away from 0.50 by $>0.015$, common in FFPE short-fragment capture) and \texttt{recenter\_baf} was turned off. & Enable \texttt{recenter\_baf: true} in the pipeline config and re-run so upper and lower BAF bands are centered symmetrically around 0.50. \\
 \addlinespace[4pt]

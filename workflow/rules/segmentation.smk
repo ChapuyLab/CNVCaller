@@ -40,6 +40,7 @@ rule segment:
         tmpdir=scratch_dir,
     shell:
         """
+        export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
         mkdir -p "{resources.tmpdir}" "{params.output_prefix}"
         if [ "{params.method}" = "pscbs" ]; then
             echo "Running {wildcards.run_pass} PSCBS segmentation..." > {log}

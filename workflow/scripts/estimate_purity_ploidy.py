@@ -199,17 +199,27 @@ def load_cns_segments(cns_path: str | Path) -> tuple[pd.DataFrame, str]:
     out["end"] = out["end"].astype(np.int64)
     out["length"] = np.maximum(1, out["end"] - out["start"])
 
-    sex = _infer_sex(out)
+    sex, sex_metrics = _infer_sex_with_metrics(out)
     auto = out[out["chrom"].isin(AUTOSOMES)].copy()
     auto = auto.sort_values(["chrom", "start"]).reset_index(drop=True)
+    auto.attrs["sex_metrics"] = sex_metrics
     return auto, sex
 
 
 def _infer_sex(df: pd.DataFrame) -> str:
     """Fast weighted-median sex inference from CNS depth/log2/non-PAR chrX BAF (synced with common.smk)."""
-    def wmed(sub: pd.DataFrame, col: str) -> float | None:
+    return _infer_sex_with_metrics(df)[0]
+
+
+def _infer_sex_with_metrics(df: pd.DataFrame) -> tuple[str, dict[str, float | None]]:
+    """Infer sample sex from CNS depth/log2/BAF and return key chrX/chrY depth ratios."""
+    def wmed(sub: pd.DataFrame, col: str, use_length: bool = False) -> float | None:
         v = sub[col].to_numpy(dtype=float)
-        w = sub["probes"].fillna(sub["length"]).to_numpy(dtype=float)
+        w = (
+            sub["length"].to_numpy(dtype=float)
+            if use_length
+            else sub["probes"].fillna(sub["length"]).to_numpy(dtype=float)
+        )
         m = np.isfinite(v) & np.isfinite(w) & (w > 0)
         if not m.any():
             return None
@@ -230,6 +240,22 @@ def _infer_sex(df: pd.DataFrame) -> str:
     xl_rel = (xl - al) if (al is not None and xl is not None) else None
     yl_rel = (yl - al) if (al is not None and yl is not None) else None
 
+    # Unique MSY (6.5-56.8 Mb) length-weighted chrY/auto avoids FFPE XTR cross-mapping
+    ad_len = wmed(auto, "depth", use_length=True)
+    cy_msy = cy[(cy["start"] >= 6_500_000) & (cy["end"] <= 56_800_000)]
+    yd_msy_len = wmed(cy_msy if len(cy_msy) else cy, "depth", use_length=True)
+    yr_msy_len = (
+        (yd_msy_len / ad_len)
+        if (ad_len and ad_len > 0 and yd_msy_len is not None)
+        else yr
+    )
+    metrics: dict[str, float | None] = {
+        "yr": yr,
+        "yr_msy_len": yr_msy_len,
+        "xr": xr,
+        "yx": yx,
+    }
+
     x_het = None
     if len(cx) and "cns_baf" in cx.columns:
         nonpar = cx[(cx["start"] > 3_000_000) & (cx["end"] < 154_000_000)]
@@ -242,7 +268,7 @@ def _infer_sex(df: pd.DataFrame) -> str:
 
     if yr is not None:
         if yr >= 0.10 and (yx is None or yx >= 0.14):
-            return "M"
+            return "M", metrics
         if (
             xr is not None
             and xl_rel is not None
@@ -251,15 +277,50 @@ def _infer_sex(df: pd.DataFrame) -> str:
                 or (xr < 0.60 and xl_rel <= -0.80)
             )
         ):
-            return "M"
-        return "F"
+            return "M", metrics
+        return "F", metrics
     if xr is not None:
-        return "M" if (xr < 0.72 and (x_het is None or x_het < 0.2)) else "F"
+        return ("M" if (xr < 0.72 and (x_het is None or x_het < 0.2)) else "F"), metrics
     if yl_rel is not None and yl_rel >= -1.0 and (x_het is None or x_het < 0.2):
-        return "M"
+        return "M", metrics
     if xl_rel is not None and xl_rel <= -0.5 and (x_het is None or x_het < 0.2):
+        return "M", metrics
+    return "F", metrics
+
+
+def _refine_sex_with_germline_vcf(
+    sex: str,
+    sex_metrics: dict[str, float | None],
+    baf_info: dict[str, Any],
+    n_auto_germline: int,
+) -> str:
+    """Rescue Loss-of-Y (LOY) males misclassified as 'F' by CNS depth alone.
+
+    A male tumor with somatic LOY plus chrX gain/WGD can pull CNS chrY/auto below
+    depth thresholds and chrX/auto into the female range, while remaining strictly
+    hemizygous on non-PAR chrX. Requires four orthogonal checks before F -> M:
+      1. Informative germline VCF with >=500 autosomal sites and >=1 chrX site
+         (prevents false flips if chrX was stripped from the VCF).
+      2. Hemizygous non-PAR chrX (<10 hetSNPs at DP>=15, 0.10<=AF<=0.90),
+         mutually exclusive with cnvkit_call.py diploid-X female clamping tiers.
+      3. Residual probe-weighted chrY/auto >= 0.035 AND unique MSY (6.5-56.8 Mb)
+         length-weighted chrY/auto >= 0.015 (blocks FFPE PAR/XTR bleed-through
+         and high-purity females with somatic whole-chrX LOH).
+      4. Never flips M -> F (preserves XXY / contaminated males).
+    """
+    if sex != "F" or n_auto_germline < 500:
+        return sex
+    if int(baf_info.get("x_any_sites", 0)) < 1:
+        return sex
+    yr = sex_metrics.get("yr")
+    yr_msy = sex_metrics.get("yr_msy_len")
+    if yr is None or yr < 0.035:
+        return sex
+    if yr_msy is not None and yr_msy < 0.015:
+        return sex
+    if int(baf_info.get("x_nonpar_het", 0)) < 10:
         return "M"
-    return "F"
+    return sex
 
 
 # -----------------------------------------------------------------------------
@@ -302,11 +363,19 @@ def load_germline_snps_and_baf_profiles(
             "mu_ref": mu_ref,
             "m_conc": m_conc,
             "recenter_bias_b": recenter_bias_b,
+            "x_any_sites": 0,
+            "x_nonpar_het": 0,
+            "x_nonpar_lo": 0,
+            "x_nonpar_hi": 0,
         }, germline_sites
 
     chrom_snps: dict[str, list[tuple[int, int, int]]] = {}
     fmt_cache: dict[str, tuple[int, int, int]] = {}
     tumor_idx = None
+    x_any_sites = 0
+    x_nonpar_het = 0
+    x_nonpar_lo = 0
+    x_nonpar_hi = 0
 
     with _smart_open(germline_vcf) as fh:
         for line in fh:
@@ -335,6 +404,18 @@ def load_germline_snps_and_baf_profiles(
             if len(cols) <= tumor_idx:
                 continue
             ch = _norm_chrom(cols[0])
+            if ch == "X":
+                x_any_sites += 1
+                pos = int(cols[1])
+                if 3_000_000 < pos < 154_000_000:
+                    dp, _alt_c, af = _parse_ad_af_fast(cols[8], cols[tumor_idx], cols[3], cols[4], fmt_cache)
+                    if dp is not None and dp >= 15 and af is not None and 0.10 <= af <= 0.90:
+                        x_nonpar_het += 1
+                        if af < 0.50:
+                            x_nonpar_lo += 1
+                        elif af > 0.50:
+                            x_nonpar_hi += 1
+                continue
             if ch not in AUTOSOMES:
                 continue
             pos = int(cols[1])
@@ -455,6 +536,10 @@ def load_germline_snps_and_baf_profiles(
         "mu_ref": mu_ref,
         "m_conc": m_conc,
         "recenter_bias_b": recenter_bias_b,
+        "x_any_sites": x_any_sites,
+        "x_nonpar_het": x_nonpar_het,
+        "x_nonpar_lo": x_nonpar_lo,
+        "x_nonpar_hi": x_nonpar_hi,
     }, germline_sites
 
 
@@ -589,6 +674,21 @@ def _eval_grid_batch(
     )
     low_ploidy_prior = 0.35 * np.maximum(0.0, 1.75 - psi_vec) ** 1.5
 
+    # Noise-aware low-purity grid-packing prior: at low purity, adjacent integer CN levels
+    # pack closely in log2R (`step_l2 = (1/ln2) * p / (p*psi + 2*(1-p))`), allowing noisy
+    # segments to snap onto spurious non-mode CN states (CN != round(psi)). Weighting by
+    # `cn_non_mode_frac` leaves flat/silent genomes untouched (preventing tumor-only drift
+    # toward p=1.0), and capping `psi_eff <= 2.40` avoids double-penalizing true WGD fits.
+    c_mode = np.maximum(1.0, np.round(psi_vec))[:, None]
+    cn_non_mode_frac = np.sum(w_seg[None, :] * (best_C != c_mode), axis=1)
+    psi_eff_pack = np.minimum(psi_vec, 2.40)
+    step_l2 = (p_vec / np.maximum(p_vec * psi_eff_pack + 2.0 * (1.0 - p_vec), 1e-4)) / math.log(2.0)
+    pack_ratio = float(sigma_logr) / np.maximum(step_l2, 1e-4)
+    pack_taper = np.clip((0.38 - p_vec) / 0.10, 0.0, 1.0)
+    low_purity_packing_prior = (
+        2.2 * cn_non_mode_frac * pack_taper * np.maximum(0.0, pack_ratio - 0.25) ** 1.5
+    )
+
     total_loss = (
         data_loss
         + ploidy_consistency
@@ -598,6 +698,7 @@ def _eval_grid_batch(
         + weak_wgd_pen
         + weak_hex_pen
         + low_ploidy_prior
+        + low_purity_packing_prior
     )
     details = {
         "data_loss": data_loss,
@@ -1345,9 +1446,64 @@ def fit_somatic_clonal_peak(
             "delta_bic": round(delta_bic, 2),
             "n_clonal_snvs": n_clonal,
             "ffpe_consistent": ffpe_ok,
+            "is_subclonal": False,
         }
     )
     return res
+
+
+def _is_subclonal_low_vaf_peak(
+    som_peak: dict[str, Any],
+    snv_df: pd.DataFrame,
+    anchor_df: pd.DataFrame,
+    neutral_seg_mask: np.ndarray,
+    is_tumor_only: bool,
+) -> bool:
+    """Return True if a low-VAF somatic peak (mu_s <= 0.14) sits below a clonal upper tail.
+
+    In FFPE or subclone-rich tumors, dense low-VAF clusters (VAF 0.08-0.12) can dominate
+    the single-peak Beta-Binomial EM even when genuine clonal mutations sit at VAF 0.18-0.35.
+    Gated strictly to mu_s <= 0.14 so valid medium/high-purity clonal peaks are never altered.
+    """
+    if not som_peak.get("valid") or not np.isfinite(som_peak.get("mu_s", np.nan)):
+        return False
+    mu_s = float(som_peak["mu_s"])
+    if mu_s > 0.14:
+        return False
+
+    neut_indices = set(np.where(neutral_seg_mask)[0].tolist())
+    sub_s = snv_df[snv_df["seg_idx"].isin(neut_indices)] if not snv_df.empty else snv_df
+    f_above = 0.0
+    n_above = 0
+    if not sub_s.empty:
+        v = sub_s["vaf"].to_numpy(dtype=float)
+        d = sub_s["dp"].to_numpy(dtype=float)
+        if is_tumor_only:
+            keep = v < 0.37
+            v, d = v[keep], d[keep]
+        if len(v) >= 8:
+            se = np.sqrt(np.maximum(mu_s * (1.0 - mu_s) / np.maximum(d, 10.0), 1e-4))
+            above = v > (mu_s + np.maximum(0.055, 2.0 * se))
+            n_above = int(np.sum(above))
+            f_above = float(np.mean(above))
+
+    n_anc_above = 0
+    sub_a = anchor_df[anchor_df["seg_idx"].isin(neut_indices)] if not anchor_df.empty else anchor_df
+    if not sub_a.empty:
+        av = sub_a["vaf"].to_numpy(dtype=float)
+        ad = sub_a["dp"].to_numpy(dtype=float)
+        if is_tumor_only:
+            keep_a = av < 0.38
+            av, ad = av[keep_a], ad[keep_a]
+        if len(av) >= 1:
+            ase = np.sqrt(np.maximum(mu_s * (1.0 - mu_s) / np.maximum(ad, 10.0), 1e-4))
+            n_anc_above = int(np.sum(av > (mu_s + np.maximum(0.055, 2.0 * ase))))
+
+    if (f_above >= 0.12 and n_above >= 6) or (n_anc_above >= 2):
+        return True
+    if mu_s <= 0.10 and ((f_above >= 0.08 and n_above >= 4) or n_anc_above >= 1):
+        return True
+    return False
 
 
 def score_solutions_with_somatic_snvs(
@@ -1512,10 +1668,15 @@ def score_solutions_with_somatic_snvs(
             denom0 = max(p * c0 + 2.0 * (1.0 - p), 1e-4)
             max_u = int(max(1, min(4, round(m0))))
             pred_peaks = [(p * u) / denom0 for u in range(1, max_u + 1)]
-            min_diff = min(abs(mu_obs - vp) for vp in pred_peaks)
-            peak_pen = float(min(0.45, 4.5 * max(0.0, min_diff - 0.025) ** 1.5))
-            if mu_obs > max(pred_peaks) + 0.04:
-                peak_pen += float(min(0.40, 3.5 * (mu_obs - max(pred_peaks) - 0.03)))
+            if bool(som_peak.get("is_subclonal")):
+                # Subclonal low-VAF peak only acts as a lower bound on purity
+                if mu_obs > max(pred_peaks) + 0.04:
+                    peak_pen = float(min(0.40, 3.5 * (mu_obs - max(pred_peaks) - 0.03)))
+            else:
+                min_diff = min(abs(mu_obs - vp) for vp in pred_peaks)
+                peak_pen = float(min(0.45, 4.5 * max(0.0, min_diff - 0.025) ** 1.5))
+                if mu_obs > max(pred_peaks) + 0.04:
+                    peak_pen += float(min(0.40, 3.5 * (mu_obs - max(pred_peaks) - 0.03)))
             if germ_confounded_peak:
                 peak_pen *= 0.15
 
@@ -1525,11 +1686,13 @@ def score_solutions_with_somatic_snvs(
         sol["anchor_nll"] = round(anc_nll, 4)
         sol["anchor_impossible_frac"] = round(anc_imp_frac, 4)
 
+        # Matched TN calls lack private germline SNP leakage, so impossible somatic/anchor VAFs
+        # carry stronger discriminative weight; keep TO weights conservative for FFPE safety.
         w_som = 0.035 if not is_tumor_only else 0.018
-        w_imp = 0.55 if not is_tumor_only else 0.35
+        w_imp = 1.60 if not is_tumor_only else 0.35
         anc_conf = min(1.0, n_anc_eff / 5.0)
         w_anc_nll = (0.045 if not is_tumor_only else 0.035) * anc_conf
-        w_anc_imp = (0.55 if not is_tumor_only else 0.45) * anc_conf
+        w_anc_imp = (1.30 if not is_tumor_only else 0.45) * anc_conf
         sol["combined_loss"] = float(
             sol["grid_loss"]
             + w_som * mean_nll
@@ -2023,6 +2186,12 @@ def estimate_sample(
     baf_info, germline_sites = load_germline_snps_and_baf_profiles(
         auto_df, germline_vcf, rg_tumor
     )
+    sex = _refine_sex_with_germline_vcf(
+        sex,
+        auto_df.attrs.get("sex_metrics", {}),
+        baf_info,
+        len(germline_sites),
+    )
     timings["germline_baf_s"] = time.perf_counter() - t0
 
     # 3. 2D (purity, ploidy) grid search + basin-diverse local refinement
@@ -2058,6 +2227,9 @@ def estimate_sample(
     )
     som_peak = fit_somatic_clonal_peak(
         snv_df, neutral_mask, baf_info["mu_ref"], baf_info["m_conc"], is_tumor_only=is_to
+    )
+    som_peak["is_subclonal"] = _is_subclonal_low_vaf_peak(
+        som_peak, snv_df, anchor_df, neutral_mask, is_tumor_only=is_to
     )
     add_somatic_guided_diploid_candidate(
         grid_res, som_peak, min_ploidy=min_ploidy, min_purity=min_purity, max_purity=max_purity
@@ -2145,6 +2317,7 @@ def estimate_sample(
                 _to_anc_iqr = float(np.percentile(_nv, 75) - np.percentile(_nv, 25))
                 if _to_anc_iqr <= 0.15 and (
                     (not som_peak["valid"])
+                    or bool(som_peak.get("is_subclonal"))
                     or (
                         float(som_peak["purity"]) >= 0.68
                         and 2.0 * _to_anc_med < float(som_peak["purity"]) - 0.12
@@ -2154,7 +2327,7 @@ def estimate_sample(
 
         if _use_to_anchor:
             # Silent tumor-only genome: prefer tight curated driver-gene median VAF
-            # when unsupervised SomPeak is absent or sits in the FFPE private-germline zone
+            # when unsupervised SomPeak is absent, subclonal, or sits in the private-germline zone
             fit_method = "DRIVER_ANCHOR"
             final_purity = float(np.clip(2.0 * _to_anc_med, min_purity, max_purity))
             final_ploidy = 2.0
@@ -2177,7 +2350,7 @@ def estimate_sample(
                     "wgd_major2_frac": 0.0,
                 },
             )
-        elif som_peak["valid"]:
+        elif som_peak["valid"] and (not bool(som_peak.get("is_subclonal"))):
             fit_method = "SOMATIC_PEAK"
             final_purity = float(np.clip(som_peak["purity"], min_purity, max_purity))
             final_ploidy = 2.0
@@ -2333,7 +2506,7 @@ def estimate_sample(
         if np.isfinite(sel_gl) and np.isfinite(best_gl) and best_gl > 0 and sel_gl > 1.5 * best_gl:
             qc_warnings.append(f"Somatic overrode better CN+BAF fit ({sel_gl:.2f} vs {best_gl:.2f})")
     if n_auto_segs > 250 or (n_auto_segs > 170 and (seg_stats.get("targ_diff_sd") or 0.0) >= 0.23):
-        qc_warnings.append(f"High FFPE seg noise (segs={n_auto_segs})")
+        qc_warnings.append(f"High seg noise (segs={n_auto_segs})")
     if ab_any < 0.02 or fit_method == "UNIDENTIFIABLE_SILENT":
         qc_warnings.append("Quiet genome (CNV purity unidentifiable)")
     if is_to and tumor_dna_frac >= float(high_purity_threshold) and pass_label and "Pass 2" not in str(pass_label):

@@ -11,6 +11,7 @@ import numpy as np
 from numpy import ndarray
 from pandas.core.frame import DataFrame
 from pandas.core.series import Series
+from scipy.special import betainc, betaln, gammaln
 from skgenome import tabio
 
 from cnvlib import segfilters
@@ -19,12 +20,12 @@ from cnvlib.cnary import CopyNumArray
 from cnvlib.vary import VariantArray
 
 
-def _weighted_median_col(sub_df: DataFrame, col: str) -> float | None:
-    """Compute probe/length-weighted median of `col` in a segment DataFrame."""
+def _weighted_median_col(sub_df: DataFrame, col: str, use_length: bool = False) -> float | None:
+    """Compute probe- or length-weighted median of `col` in a segment DataFrame."""
     if sub_df.empty or col not in sub_df.columns:
         return None
     vals = sub_df[col].to_numpy(dtype=float)
-    if "probes" in sub_df.columns:
+    if (not use_length) and ("probes" in sub_df.columns):
         w = sub_df["probes"].to_numpy(dtype=float)
     else:
         w = (sub_df["end"].to_numpy(dtype=float) - sub_df["start"].to_numpy(dtype=float))
@@ -46,16 +47,16 @@ def _is_high_confidence_female_for_y_clamp(
 ) -> bool:
     """Return True ONLY when multi-modal evidence unambiguously confirms female sex.
 
-    Prevents clamping chrY to 0 copies on ambiguous samples, noisy FFPE chrY profiles,
-    or complete/partial somatic loss-of-Y (LOY) males misclassified as female.
-    Requires ALL of:
-      1. `is_sample_female` is True.
-      2. chrY/autosome weighted-median depth ratio <= 0.03 (female cross-mapping floor).
-      3. Positive diploid-X confirmation:
-         - With VCF (`variants`): >= 10 non-PAR chrX hetSNPs (3-154 Mb) with
-           0.10 <= AF <= 0.90 AND >= 3 SNPs on each side of 0.50 (symmetric
-           heterozygous bands, impossible in hemizygous males), plus chrX/auto >= 0.55.
-         - Without VCF: chrX/autosome weighted-median depth ratio >= 0.75.
+    Accounts for short-fragment FFPE cross-mapping from chrX onto chrY X-transposed
+    region (XTR, <6.5 Mb) and gametolog baits by computing both probe-weighted chrY/auto
+    (`yr_probe`) and length-weighted unique male-specific Y (MSY, 6.5-56.8 Mb) chrY/auto
+    (`yr_msy_len`). Never requires an external FFPE flag:
+      - Tier 1 (strong symmetric VCF diploid-X: >=25 non-PAR chrX hetSNPs, >=8 each side,
+        minor-side fraction >=0.25): requires min(yr_probe, yr_msy_len) <= 0.06,
+        yr_probe <= 0.15, and chrX/auto >= 0.40 (handles female somatic chrX loss).
+      - Tier 2 (moderate VCF diploid-X: >=10 non-PAR chrX hetSNPs, >=3 each side):
+        requires min(yr_probe, yr_msy_len) <= 0.03 and chrX/auto >= 0.55.
+      - Tier 3 (VCF-free fallback): strict yr_probe <= 0.03 and chrX/auto >= 0.75.
     """
     if not is_sample_female:
         return False
@@ -73,22 +74,28 @@ def _is_high_confidence_female_for_y_clamp(
     x_df = df[cnarr.chr_x_filter(diploid_parx_genome).to_numpy(dtype=bool)]
     y_df = df[y_all_mask]
 
-    ad = _weighted_median_col(auto_df, "depth")
-    xd = _weighted_median_col(x_df, "depth")
-    yd = _weighted_median_col(y_df, "depth")
+    ad = _weighted_median_col(auto_df, "depth", use_length=False)
+    xd = _weighted_median_col(x_df, "depth", use_length=False)
+    yd = _weighted_median_col(y_df, "depth", use_length=False)
     if ad is None or ad <= 0.0 or yd is None:
         logging.info("Leaving chrY unclamped: insufficient autosomal/chrY depth to confirm female sex.")
         return False
 
-    yr = yd / ad
+    yr_probe = yd / ad
     xr = (xd / ad) if (xd is not None) else None
 
-    if yr > 0.03:
-        logging.info(
-            "Leaving chrY unclamped: chrY/auto depth ratio %.4f > 0.03 (not unambiguously female).",
-            yr,
-        )
-        return False
+    # Unique MSY length-weighted depth ratio avoids X-homologous bait cross-mapping (Yp11.2 XTR)
+    ad_len = _weighted_median_col(auto_df, "depth", use_length=True)
+    y_msy_df = y_df[(y_df["start"] >= 6_500_000) & (y_df["end"] <= 56_800_000)]
+    yd_msy_len = _weighted_median_col(
+        y_msy_df if not y_msy_df.empty else y_df, "depth", use_length=True
+    )
+    yr_msy_len = (
+        (yd_msy_len / ad_len)
+        if (ad_len is not None and ad_len > 0.0 and yd_msy_len is not None)
+        else yr_probe
+    )
+    yr_eff = min(yr_probe, yr_msy_len)
 
     if variants is not None and len(variants) > 0:
         vdf = variants.data
@@ -111,11 +118,29 @@ def _is_high_confidence_female_for_y_clamp(
             n_x_het = len(x_nonpar)
             n_lo = n_hi = n_x_het // 2
 
-        if n_x_het >= 10 and n_lo >= 3 and n_hi >= 3 and (xr is None or xr >= 0.55):
+        min_side_frac = (min(n_lo, n_hi) / n_x_het) if n_x_het > 0 else 0.0
+        strong_vcf_xx = (n_x_het >= 25) and (n_lo >= 8) and (n_hi >= 8) and (min_side_frac >= 0.25)
+        mod_vcf_xx = (n_x_het >= 10) and (n_lo >= 3) and (n_hi >= 3)
+
+        if strong_vcf_xx and yr_eff <= 0.06 and yr_probe <= 0.15 and (xr is None or xr >= 0.40):
             logging.info(
                 "Clamping chrY to 0 copies for high-confidence female "
-                "(chrY/auto=%.4f, chrX/auto=%s, non-PAR chrX hetSNPs=%d [%d<0.5, %d>0.5]).",
-                yr,
+                "(yr_probe=%.4f, yr_msy_len=%.4f, chrX/auto=%s, non-PAR chrX hetSNPs=%d [%d<0.5, %d>0.5]).",
+                yr_probe,
+                yr_msy_len,
+                f"{xr:.3f}" if xr is not None else "NA",
+                n_x_het,
+                n_lo,
+                n_hi,
+            )
+            return True
+
+        if mod_vcf_xx and yr_eff <= 0.03 and (xr is None or xr >= 0.55):
+            logging.info(
+                "Clamping chrY to 0 copies for high-confidence female "
+                "(yr_probe=%.4f, yr_msy_len=%.4f, chrX/auto=%s, non-PAR chrX hetSNPs=%d [%d<0.5, %d>0.5]).",
+                yr_probe,
+                yr_msy_len,
                 f"{xr:.3f}" if xr is not None else "NA",
                 n_x_het,
                 n_lo,
@@ -125,8 +150,9 @@ def _is_high_confidence_female_for_y_clamp(
 
         logging.info(
             "Leaving chrY unclamped: sex not 100%% confirmed female "
-            "(chrY/auto=%.4f, chrX/auto=%s, non-PAR chrX hetSNPs=%d [%d<0.5, %d>0.5]).",
-            yr,
+            "(yr_probe=%.4f, yr_msy_len=%.4f, chrX/auto=%s, non-PAR chrX hetSNPs=%d [%d<0.5, %d>0.5]).",
+            yr_probe,
+            yr_msy_len,
             f"{xr:.3f}" if xr is not None else "NA",
             n_x_het,
             n_lo,
@@ -134,21 +160,462 @@ def _is_high_confidence_female_for_y_clamp(
         )
         return False
 
-    # VCF-free fallback: require unambiguous diploid chrX depth alongside absent chrY
-    if xr is not None and xr >= 0.75:
+    # VCF-free fallback: strict probe-weighted chrY floor + unambiguous diploid chrX depth
+    if yr_probe <= 0.03 and xr is not None and xr >= 0.75:
         logging.info(
             "Clamping chrY to 0 copies for high-confidence female (VCF-free: chrY/auto=%.4f, chrX/auto=%.3f).",
-            yr,
+            yr_probe,
             xr,
         )
         return True
 
     logging.info(
         "Leaving chrY unclamped: VCF-free sex not 100%% confirmed female (chrY/auto=%.4f, chrX/auto=%s).",
-        yr,
+        yr_probe,
         f"{xr:.3f}" if xr is not None else "NA",
     )
     return False
+
+
+_SUBCLONAL_CCF_GRID = np.round(np.arange(0.20, 0.801, 0.05), 3)
+
+
+def _robust_sym_betabinom_ll(
+    k: ndarray,
+    n: ndarray,
+    b_pred: ndarray,
+    mu_ref: float,
+    m_conc: float,
+    eps_out: float = 0.05,
+    af_lo: float = 0.0,
+    af_hi: float = 1.0,
+    return_per_snp: bool = False,
+) -> ndarray:
+    """Outlier-resistant, AF-window-truncated symmetric Beta-Binomial log-likelihood.
+
+    Models per-SNP alt counts as:
+        (1 - eps_out) * BB_sym_trunc(k | n, b_pred, mu_ref, m_conc) + eps_out * Unif_trunc(k | n)
+    protecting BAF subclonal tests against somatic/artifact outlier SNPs and germline AF
+    window clipping in tumor-only FFPE cohorts.
+    """
+    shift = mu_ref - 0.5
+    q_hi = np.clip(b_pred + shift, 0.005, 0.995)[None, :]
+    q_lo = np.clip((1.0 - b_pred) + shift, 0.005, 0.995)[None, :]
+    a_hi, b_hi = q_hi * m_conc, (1.0 - q_hi) * m_conc
+    a_lo, b_lo = q_lo * m_conc, (1.0 - q_lo) * m_conc
+
+    k2 = k[:, None]
+    n2 = n[:, None]
+    log_comb = gammaln(n2 + 1.0) - gammaln(k2 + 1.0) - gammaln(n2 - k2 + 1.0)
+    lp_hi = log_comb + betaln(k2 + a_hi, (n2 - k2) + b_hi) - betaln(a_hi, b_hi)
+    lp_lo = log_comb + betaln(k2 + a_lo, (n2 - k2) + b_lo) - betaln(a_lo, b_lo)
+    mx = np.maximum(lp_hi, lp_lo)
+    log_bb = mx + np.log(0.5 * np.exp(lp_hi - mx) + 0.5 * np.exp(lp_lo - mx))
+
+    n_valid_k = np.maximum(1.0, np.floor(af_hi * n2) - np.ceil(af_lo * n2) + 1.0)
+    log_unif = -np.log(n_valid_k)
+
+    if af_lo > 0.0 or af_hi < 1.0:
+        m_eff = np.maximum(2.0, n2 * (m_conc + 1.0) / (n2 + m_conc) - 1.0)
+        p_in_hi = np.clip(
+            betainc(q_hi * m_eff, (1.0 - q_hi) * m_eff, af_hi)
+            - betainc(q_hi * m_eff, (1.0 - q_hi) * m_eff, af_lo),
+            1e-4,
+            1.0,
+        )
+        p_in_lo = np.clip(
+            betainc(q_lo * m_eff, (1.0 - q_lo) * m_eff, af_hi)
+            - betainc(q_lo * m_eff, (1.0 - q_lo) * m_eff, af_lo),
+            1e-4,
+            1.0,
+        )
+        p_in = np.clip(0.5 * (p_in_hi + p_in_lo), 1e-4, 1.0)
+        log_bb = log_bb - np.log(p_in)
+
+    e = float(np.clip(eps_out, 0.01, 0.25))
+    t1 = log_bb + math.log(1.0 - e)
+    t2 = log_unif + math.log(e)
+    m2 = np.maximum(t1, t2)
+    log_rob = m2 + np.log(np.exp(t1 - m2) + np.exp(t2 - m2))
+    if return_per_snp:
+        return log_rob
+    return np.sum(log_rob, axis=0)
+
+
+def _bimodal_breakpoint_ll(
+    k: ndarray,
+    n: ndarray,
+    b_alt: float,
+    mu_ref: float,
+    m_conc: float,
+    eps_out: float,
+    af_lo: float,
+    af_hi: float,
+) -> float:
+    """Null log-likelihood of a missed breakpoint merging diploid (0.50) and clonal LOH."""
+    per_snp = _robust_sym_betabinom_ll(
+        k, n, np.array([0.50, b_alt]), mu_ref, m_conc, eps_out, af_lo, af_hi, return_per_snp=True
+    )
+    ll0 = per_snp[:, 0]
+    ll1 = per_snp[:, 1]
+    best = -np.inf
+    for w in (0.25, 0.50, 0.75):
+        t0 = ll0 + math.log(1.0 - w)
+        t1 = ll1 + math.log(w)
+        mx = np.maximum(t0, t1)
+        tot = float(np.sum(mx + np.log(np.exp(t0 - mx) + np.exp(t1 - mx))))
+        if tot > best:
+            best = tot
+    return best
+
+
+def _subclonal_candidate_transitions(
+    c_int: int, ploidy_int: int, cn_exact_val: float
+) -> list[tuple[tuple[int, int], tuple[int, int], str]]:
+    """Return biologically identifiable baseline-anchored 2-state subclonal transitions.
+
+    Excludes unidentifiable LOH-to-LOH upward transitions `(M, 0) -> (M+1, 0)` where
+    minor allele is 0 in both states and BAF barely changes.
+    """
+    bM = max(1, (ploidy_int + 1) // 2)
+    bm = max(0, ploidy_int - bM)
+    cands: list[tuple[tuple[int, int], tuple[int, int], str]] = []
+    if bm >= 1:
+        cands.append(((bM, bm), (bM, bm - 1), "subclonal_loss"))
+        cands.append(((bM, bm), (bM + 1, bm - 1), "subclonal_cnloh"))
+    cands.append(((bM, bm), (bM + 1, bm), "subclonal_gain"))
+    if ploidy_int >= 3 and bm >= 2:
+        cands.append(((bM, bm), (bM - 1, bm - 1), "subclonal_loss"))
+        cands.append(((bM, bm), (bM, 0), "subclonal_loss"))
+    if c_int <= 1 and cn_exact_val < 0.85:
+        cands.append(((1, 0), (0, 0), "subclonal_loss"))
+
+    seen: set[tuple[tuple[int, int], tuple[int, int]]] = set()
+    uniq: list[tuple[tuple[int, int], tuple[int, int], str]] = []
+    for s0, s1, lab in cands:
+        key = (s0, s1)
+        if key not in seen and s0 != s1 and s1[0] >= s1[1] >= 0 and s0[0] >= s0[1] >= 0:
+            seen.add(key)
+            uniq.append((s0, s1, lab))
+    return uniq
+
+
+def _annotate_subclonal_cn(
+    outarr: CopyNumArray,
+    obs_log2: ndarray,
+    absolutes: Series,
+    variants: VariantArray | None,
+    purity: float,
+    ploidy: float,
+    diploid_parx_genome: str | None,
+    is_tumor_only: bool = False,
+) -> None:
+    """Append `cn_exact`, `cn_ccf`, `cn_subclonal`, and `cn_clonality` to calibrated CNS.
+
+    Uses the benchmarked BAF-confirmed joint (`log2R` + outlier-resistant truncated
+    Beta-Binomial BAF + bimodal missed-breakpoint guard) test on autosomal segments,
+    calibrated automatically from each sample's own neutral segments (no FFPE flag needed).
+    """
+    df = outarr.data
+    n_rows = len(df)
+    ce_arr = absolutes.to_numpy(dtype=float)
+    cn_exact_out = np.round(ce_arr, 3)
+    cn_ccf_out = np.full(n_rows, np.nan, dtype=float)
+    cn_sub_out = np.zeros(n_rows, dtype=bool)
+    cn_clon_out = np.full(n_rows, "neutral", dtype=object)
+
+    p = float(purity) if (purity is not None and 0.0 < float(purity) <= 1.0) else 1.0
+    psi = float(ploidy)
+    psi_int = max(1, int(round(psi)))
+    d_auto = p * psi + 2.0 * (1.0 - p)
+
+    auto_mask = ~(
+        outarr.chr_x_filter(None).to_numpy(dtype=bool)
+        | outarr.chr_y_filter(None).to_numpy(dtype=bool)
+    )
+    cn_arr = df["cn"].fillna(psi_int).to_numpy(dtype=int)
+    cn2_arr = df["cn2"].to_numpy(dtype=float) if "cn2" in df.columns else np.full(n_rows, np.nan)
+    probes_arr = df["probes"].fillna(0).to_numpy(dtype=float) if "probes" in df.columns else np.zeros(n_rows)
+
+    # Set default clonality labels before statistical subclonal testing
+    for i in range(n_rows):
+        if not auto_mask[i]:
+            cn_clon_out[i] = "sex_chr"
+            continue
+        if p < 0.30:
+            cn_clon_out[i] = "unpowered"
+            continue
+        is_cnloh_clonal = (cn_arr[i] == psi_int) and np.isfinite(cn2_arr[i]) and (cn2_arr[i] == 0.0)
+        if cn_arr[i] != psi_int or is_cnloh_clonal:
+            cn_clon_out[i] = "clonal"
+            cn_ccf_out[i] = 1.0
+        else:
+            cn_clon_out[i] = "neutral"
+
+    if p < 0.30 or variants is None or len(variants) == 0:
+        outarr["cn_exact"] = cn_exact_out
+        outarr["cn_ccf"] = cn_ccf_out
+        outarr["cn_subclonal"] = cn_sub_out
+        outarr["cn_clonality"] = cn_clon_out
+        return
+
+    # Map per-SNP (alt_count, depth) from loaded VariantArray onto autosomal segments
+    vdf = variants.data
+    if "depth" not in vdf.columns or ("alt_count" not in vdf.columns and "alt_freq" not in vdf.columns):
+        outarr["cn_exact"] = cn_exact_out
+        outarr["cn_ccf"] = cn_ccf_out
+        outarr["cn_subclonal"] = cn_sub_out
+        outarr["cn_clonality"] = cn_clon_out
+        return
+
+    vd = vdf["depth"].to_numpy(dtype=float)
+    if "alt_count" in vdf.columns:
+        va = vdf["alt_count"].to_numpy(dtype=float)
+    else:
+        va = np.rint(vdf["alt_freq"].to_numpy(dtype=float) * vd)
+    v_ok = np.isfinite(vd) & np.isfinite(va) & (vd >= 15.0) & (va >= 0.0) & (va <= vd)
+    v_sub = vdf.loc[v_ok]
+    va = va[v_ok]
+    vd = vd[v_ok]
+
+    af_lo, af_hi = 0.0, 1.0
+    if is_tumor_only and len(va) >= 50:
+        all_af = va / vd
+        q_lo = float(np.percentile(all_af, 0.5))
+        q_hi = float(np.percentile(all_af, 99.5))
+        min_af = float(np.min(all_af))
+        max_af = float(np.max(all_af))
+        af_lo = 0.15 if (q_lo >= 0.135 and min_af >= 0.10) else (0.05 if q_lo >= 0.04 else 0.0)
+        af_hi = 0.85 if (q_hi <= 0.865 and max_af <= 0.90) else (0.95 if q_hi <= 0.96 else 1.0)
+
+    v_ch = v_sub["chromosome"].astype(str).str.replace(r"^chr", "", case=False, regex=True).str.upper().to_numpy()
+    v_pos = v_sub["start"].to_numpy(dtype=np.int64)
+    s_ch = df["chromosome"].astype(str).str.replace(r"^chr", "", case=False, regex=True).str.upper().to_numpy()
+    s_start = df["start"].to_numpy(dtype=np.int64)
+    s_end = df["end"].to_numpy(dtype=np.int64)
+
+    # Index SNPs by normalized chromosome
+    v_by_ch: dict[str, tuple[ndarray, ndarray, ndarray]] = {}
+    if len(v_ch) > 0:
+        v_df_idx = DataFrame({"ch": v_ch, "pos": v_pos, "a": va, "d": vd})
+        for ch_k, grp in v_df_idx.groupby("ch", sort=False):
+            v_by_ch[str(ch_k)] = (
+                grp["pos"].to_numpy(dtype=np.int64),
+                grp["a"].to_numpy(dtype=float),
+                grp["d"].to_numpy(dtype=float),
+            )
+
+    seg_snps: list[tuple[ndarray, ndarray] | None] = [None] * n_rows
+    n_snps = np.zeros(n_rows, dtype=int)
+    neutral_afs: list[ndarray] = []
+    neutral_dps: list[ndarray] = []
+    neutral_all_afs: list[ndarray] = []
+
+    auto_indices = np.where(auto_mask)[0]
+    seg_by_ch: dict[str, list[int]] = {}
+    for idx_i in auto_indices:
+        seg_by_ch.setdefault(str(s_ch[idx_i]), []).append(int(idx_i))
+
+    for ch_k, seg_ids_list in seg_by_ch.items():
+        s_tup = v_by_ch.get(ch_k)
+        if s_tup is None:
+            continue
+        pos_c, a_c, d_c = s_tup
+        seg_ids = np.asarray(seg_ids_list, dtype=int)
+        # Ensure segments are sorted by start coordinate for searchsorted
+        ord_s = np.argsort(s_start[seg_ids])
+        seg_ids = seg_ids[ord_s]
+        st_c = s_start[seg_ids]
+        en_c = s_end[seg_ids]
+
+        loc = np.searchsorted(st_c, pos_c, side="right") - 1
+        valid = (loc >= 0) & (loc < len(st_c))
+        safe = np.where(valid, loc, 0)
+        in_seg = valid & (pos_c <= en_c[safe])
+        if not np.any(in_seg):
+            continue
+        m_seg = seg_ids[loc[in_seg]]
+        m_a = a_c[in_seg]
+        m_d = d_c[in_seg]
+        ord_m = np.argsort(m_seg, kind="mergesort")
+        m_seg, m_a, m_d = m_seg[ord_m], m_a[ord_m], m_d[ord_m]
+        uniq, pts = np.unique(m_seg, return_index=True)
+        for gid, a_ch, d_ch in zip(uniq, np.split(m_a, pts[1:]), np.split(m_d, pts[1:])):
+            n_snps[gid] = len(a_ch)
+            if np.isfinite(obs_log2[gid]) and abs(obs_log2[gid]) < 0.12 and len(a_ch) >= 15:
+                af_ch = a_ch / d_ch
+                mid = (af_ch > 0.25) & (af_ch < 0.75)
+                if mid.sum() >= 10 and float(np.median(np.abs(af_ch[mid] - 0.5))) < 0.065:
+                    neutral_afs.append(af_ch[mid])
+                    neutral_dps.append(d_ch[mid])
+                    neutral_all_afs.append(af_ch)
+            if len(a_ch) > 250:
+                si = np.linspace(0, len(a_ch) - 1, 250, dtype=int)
+                a_ch, d_ch = a_ch[si], d_ch[si]
+            seg_snps[gid] = (a_ch, d_ch)
+
+    # Calibrate sample mu_ref, m_conc, eps_out, and neutral-segment log2 SD automatically
+    mu_ref = 0.49
+    m_conc = 60.0
+    eps_out = 0.06
+    if neutral_afs:
+        all_naf = np.concatenate(neutral_afs)
+        all_ndp = np.concatenate(neutral_dps)
+        all_full = np.concatenate(neutral_all_afs)
+        if len(all_naf) >= 30:
+            mu_ref = float(np.clip(np.median(all_naf), 0.45, 0.51))
+            emp_var = float(np.var(all_naf))
+            bin_var = float(np.mean(mu_ref * (1.0 - mu_ref) / np.maximum(all_ndp, 1.0)))
+            rho = max(0.0, emp_var - bin_var) / max(mu_ref * (1.0 - mu_ref), 1e-6)
+            m_conc = float(np.clip((1.0 - rho) / rho, 15.0, 100.0)) if rho > 1e-4 else 100.0
+            tail_frac = float(np.mean((all_full < 0.25) | (all_full > 0.75)))
+            eps_out = float(np.clip(tail_frac * 1.5 + 0.03, 0.03, 0.22))
+
+    near_mode = auto_mask & (cn_arr == psi_int) & (probes_arr >= 10) & np.isfinite(obs_log2)
+    if np.sum(near_mode) >= 5:
+        l2_pred_mode = math.log2(max((p * psi_int + 2.0 * (1.0 - p)) / d_auto, 1e-4))
+        resid = obs_log2[near_mode] - l2_pred_mode
+        sigma_l2_samp = float(np.clip(1.4826 * np.median(np.abs(resid - np.median(resid))), 0.04, 0.16))
+    else:
+        sigma_l2_samp = 0.07
+
+    clonal_states = [(C, M, C - M) for C in range(0, 9) for M in range((C + 1) // 2, C + 1)]
+    cl_C = np.array([s[0] for s in clonal_states], dtype=float)
+    cl_M = np.array([s[1] for s in clonal_states], dtype=float)
+    cl_l2 = np.log2(np.maximum((p * cl_C + 2.0 * (1.0 - p)) / d_auto, 1e-4))
+    cl_baf = np.where(
+        cl_C > 0, (p * cl_M + (1.0 - p)) / np.maximum(p * cl_C + 2.0 * (1.0 - p), 1e-4), 0.5
+    )
+
+    counts = {"subclonal_loss": 0, "subclonal_gain": 0, "subclonal_cnloh": 0}
+    for i in auto_indices:
+        c_i = int(cn_arr[i])
+        l2_i = float(obs_log2[i])
+        ce_i = float(ce_arr[i])
+        pr_i = float(probes_arr[i])
+        ns_i = int(n_snps[i])
+        if (not np.isfinite(l2_i)) or (not np.isfinite(ce_i)) or c_i > 5 or pr_i < 20 or ns_i < 15 or seg_snps[i] is None:
+            continue
+
+        cands = _subclonal_candidate_transitions(c_i, psi_int, ce_i)
+        if not cands:
+            continue
+
+        k_i, d_i = seg_snps[i]
+        af_i = k_i / d_i
+        fbaf = 0.5 + np.abs((af_i - (mu_ref - 0.5)) - 0.5)
+        med_fbaf = float(np.median(fbaf))
+
+        sigma_l2_seg = math.sqrt(sigma_l2_samp ** 2 + (0.20 / math.sqrt(max(pr_i, 1.0))) ** 2)
+        sigma_cn = (math.log(2.0) * (p * max(ce_i, 0.5) + 2.0 * (1.0 - p)) / max(p, 0.05)) * sigma_l2_seg
+
+        ll_cl_l2 = -0.5 * ((l2_i - cl_l2) / sigma_l2_seg) ** 2
+        best_cl_l2_only = float(np.max(ll_cl_l2))
+        ll_cl_baf = _robust_sym_betabinom_ll(k_i, d_i, cl_baf, mu_ref, m_conc, eps_out, af_lo, af_hi)
+        ll_cl_tot = ll_cl_l2 + ll_cl_baf
+        best_cl_ll = float(np.max(ll_cl_tot))
+
+        cl_l2_ok = np.abs(l2_i - cl_l2) <= 2.5 * sigma_l2_seg
+        if not np.any(cl_l2_ok):
+            cl_l2_ok[int(np.argmax(ll_cl_l2))] = True
+        best_cl_baf_compat = float(np.max(ll_cl_baf[cl_l2_ok]))
+
+        best_sub_ll = -np.inf
+        best_sub_l2 = -np.inf
+        best_sub_baf = -np.inf
+        best_sub_ccf = np.nan
+        best_sub_lab = "none"
+        best_b_pred = 0.5
+        best_C_pred = float(psi_int)
+        best_b_alt_cl = 0.5
+        best_s0 = (1, 1)
+        best_s1 = (1, 1)
+
+        for (M0, m0), (M1, m1), lab in cands:
+            C0, C1 = M0 + m0, M1 + m1
+            C_f = (1.0 - _SUBCLONAL_CCF_GRID) * C0 + _SUBCLONAL_CCF_GRID * C1
+            M_f = (1.0 - _SUBCLONAL_CCF_GRID) * M0 + _SUBCLONAL_CCF_GRID * M1
+            l2_f = np.log2(np.maximum((p * C_f + 2.0 * (1.0 - p)) / d_auto, 1e-4))
+            b_f = np.where(
+                C_f > 0, (p * M_f + (1.0 - p)) / np.maximum(p * C_f + 2.0 * (1.0 - p), 1e-4), 0.5
+            )
+            ll_s_l2 = -0.5 * ((l2_i - l2_f) / sigma_l2_seg) ** 2
+            ll_s_baf = _robust_sym_betabinom_ll(k_i, d_i, b_f, mu_ref, m_conc, eps_out, af_lo, af_hi)
+            ll_s_tot = ll_s_l2 + ll_s_baf
+            j = int(np.argmax(ll_s_tot))
+            if ll_s_tot[j] > best_sub_ll:
+                best_sub_ll = float(ll_s_tot[j])
+                best_sub_l2 = float(ll_s_l2[j])
+                best_sub_baf = float(ll_s_baf[j])
+                best_sub_ccf = float(_SUBCLONAL_CCF_GRID[j])
+                best_sub_lab = lab
+                best_b_pred = float(b_f[j])
+                best_C_pred = float(C_f[j])
+                best_b_alt_cl = (
+                    float((p * M1 + (1.0 - p)) / max(p * C1 + 2.0 * (1.0 - p), 1e-4)) if C1 > 0 else 0.5
+                )
+                best_s0 = (M0, m0)
+                best_s1 = (M1, m1)
+
+        if not np.isfinite(best_sub_ccf):
+            continue
+
+        lrt_tot = max(0.0, 2.0 * (best_sub_ll - best_cl_ll))
+        lrt_l2 = max(0.0, 2.0 * (best_sub_l2 - best_cl_l2_only))
+        lrt_baf = max(0.0, 2.0 * (best_sub_baf - best_cl_baf_compat))
+        ll_bimod = _bimodal_breakpoint_ll(k_i, d_i, best_b_alt_cl, mu_ref, m_conc, eps_out, af_lo, af_hi)
+        lrt_unimodal = float(2.0 * (best_sub_baf - ll_bimod))
+
+        cn_err_pred = abs(ce_i - best_C_pred)
+        cn_shift_min = min(abs(ce_i - (best_s0[0] + best_s0[1])), abs(ce_i - (best_s1[0] + best_s1[1])))
+
+        if cn_err_pred > max(0.25, 1.5 * sigma_cn):
+            continue
+
+        is_sub = False
+        if best_sub_lab in ("subclonal_loss", "subclonal_gain"):
+            if (
+                cn_shift_min >= 0.20
+                and lrt_unimodal >= 2.0
+                and abs(med_fbaf - best_b_pred) <= 0.07
+                and (lrt_baf >= 10.0 or (lrt_tot >= 14.0 and lrt_baf >= 4.0 and lrt_l2 >= 4.0))
+            ):
+                is_sub = True
+        elif best_sub_lab == "subclonal_cnloh":
+            if (
+                ns_i >= 30
+                and lrt_baf >= 18.0
+                and lrt_unimodal >= 4.0
+                and med_fbaf >= 0.555
+                and abs(med_fbaf - best_b_pred) <= 0.055
+                and cn_err_pred <= max(0.22, 1.2 * sigma_cn)
+            ):
+                is_sub = True
+
+        if is_sub:
+            cn_sub_out[i] = True
+            cn_ccf_out[i] = round(best_sub_ccf, 2)
+            cn_clon_out[i] = best_sub_lab
+            counts[best_sub_lab] += 1
+
+    outarr["cn_exact"] = cn_exact_out
+    outarr["cn_ccf"] = cn_ccf_out
+    outarr["cn_subclonal"] = cn_sub_out
+    outarr["cn_clonality"] = cn_clon_out
+    logging.info(
+        "Subclonal CN annotation: %d subclonal segments (%d loss, %d gain, %d cnLOH) "
+        "[sigma_l2=%.3f, mu_ref=%.3f, m_conc=%.1f, eps_out=%.3f, af_win=[%.2f,%.2f]]",
+        sum(counts.values()),
+        counts["subclonal_loss"],
+        counts["subclonal_gain"],
+        counts["subclonal_cnloh"],
+        sigma_l2_samp,
+        mu_ref,
+        m_conc,
+        eps_out,
+        af_lo,
+        af_hi,
+    )
 
 
 def do_call(
@@ -167,6 +634,7 @@ def do_call(
         0.2,
         0.7,
     ),
+    is_tumor_only: bool = False,
 ) -> CopyNumArray:
     """Convert segmented log2 ratios (and optional hetSNP BAFs) to absolute CN calls.
 
@@ -191,6 +659,9 @@ def do_call(
     clamp_female_y = _is_high_confidence_female_for_y_clamp(
         outarr, variants, is_sample_female, diploid_parx_genome
     )
+
+    # Preserve pre-rescaling observed log2 for joint log2+BAF subclonal testing
+    obs_log2 = outarr["log2"].to_numpy(dtype=float).copy()
 
     # Always compute reference/expect and continuous absolute copy numbers once
     abs_df = absolute_dataframe(
@@ -247,6 +718,18 @@ def do_call(
 
         outarr["cn1"] = cn1_float
         outarr["cn2"] = cn2_float
+
+    if method == "clonal" and purity is not None:
+        _annotate_subclonal_cn(
+            outarr,
+            obs_log2,
+            absolutes,
+            variants,
+            purity,
+            ploidy,
+            diploid_parx_genome,
+            is_tumor_only=is_tumor_only,
+        )
 
     if filters:
         for filt in ("ampdel", "cn"):
@@ -837,6 +1320,7 @@ def _cmd_call(args: argparse.Namespace) -> None:
         args.diploid_parx_genome,
         args.filters,
         args.thresholds,
+        is_tumor_only=(args.normal_id is None),
     )
     tabio.write(cnarr, args.output or cnarr.sample_id + ".call.cns")
 

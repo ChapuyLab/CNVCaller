@@ -63,7 +63,7 @@ Row `#1` (shaded pink) is the selected solution; rows `#2–#5` are the runner-u
 | `Quiet genome (CNV purity unidentifiable)` | `< 2%` of genome has any CNV or BAF split and no somatic peak formed. | Purity cannot be reliably measured; flag as unidentifiable / low-confidence. |
 | `Low purity conflicts w/ anchors (AncImp=...)` | Very low purity (`<= 0.20`), yet `>= 50%` of known driver mutations have VAFs too high to be possible at that purity. | Check `Anchors` VAF median (`2 × med`) and `alternatives/` for a higher-purity solution with low `AncImp`. |
 | `Somatic overrode better CN+BAF fit` | Somatic mutations pulled `#1` away from a much cleaner Copy Ratio + BAF fit (`Grid L > 1.5×` worse). | Compare `#1` vs. the lowest-`Grid L` candidate. In tumor-only FFPE, private germline SNPs can occasionally inflate `SomPeak` — prefer the cleaner CN+BAF fit if they disagree. |
-| `High FFPE seg noise (segs=...)` | `> 250` autosomal segments (or `> 170` with `targ_sd >= 0.23`). | Inspect for jagged "sawtooth" oversegmentation; if orange lines look clean, the warning is harmless. |
+| `High seg noise (segs=...)` | `> 250` autosomal segments (or `> 170` with `targ_sd >= 0.23`). | Inspect for jagged "sawtooth" oversegmentation; if orange lines look clean, the warning is harmless. |
 | `BAF shifted (mu_ref=...; consider recenter_baf: true)` | Balanced germline SNPs sit off-center (`|mu_ref - 0.50| > 0.035`, common in FFPE short-fragment capture) with `recenter_baf` off. | Enable `recenter_baf: true` in config and re-run. |
 | `High f_DNA=... (LOH rescue needed)` | High tumor DNA fraction (`>= 0.65`) in tumor-only mode without Pass 2. | Enable `auto_loh_rescue: true` so Pass 2 widens the germline filter and rescues clipped LOH bands. |
 

@@ -50,8 +50,11 @@ auto_loh_purity_rescue_threshold: 0.65      # Effective tumor DNA fraction f_DNA
 # purity_ploidy: "--purity 0.8 --ploidy 2"  # Manual override (skips purity/ploidy estimation)
 
 # --- Optional segmentation & calibration flags ---
-# seg_met: pscbs                            # cbs (default), pscbs, flasso, haar
-# extra: "-t 1.0"                           # Extra flags passed to segmenter (e.g. "-t 0.75" for PSCBS undoTCN)
+# seg_met: pscbs                            # cbs (default), pscbs (weighted WES / unweighted WGS), flasso, haar
+# extra: "-t 1.0"                           # Extra flags passed to segmenter (e.g. "-t 0.75" or "--unweighted-pscbs")
+# loess_denoise: true                       # WES post-fix modal-masked multiscale GC LOESS (auto-disabled in wgs_mode)
+# loess_mode: multiscale_gc                 # multiscale_gc (default) | multiscale_soft | local_gc
+# gc_tracks: referenceFiles/gc_tracks_hg19.npz  # Optional precomputed 100kb/1Mb FASTA GC track (auto-discovered for hg19; falls back to genome FASTA or ref gc)
 # notfilterCI: true                         # Bypass filterCI segment merging (non-PSCBS path)
 # wgs_mode: false                           # Set true for WGS mode
 # G1000: referenceFiles/G1000_lociAll_hg19_WES/combined.txt  # Optional ASCAT germline loci whitelist (WGS)

@@ -239,8 +239,39 @@ scratch_dir = cfg_str("scratch_dir") or str(wrkdir / "scratch")
 seg_method = cfg_str("seg_met", "cbs")
 
 # Extra CLI flags passed to segmentation (when unset in PSCBS mode, segmentPSCBS.py
-# uses wave-adaptive undoTCN by default; set e.g. `extra: "-t 2.0"` to force a fixed value)
+# uses weighted WES PSCBS + wave-adaptive undoTCN by default; set e.g. `extra: "-t 2.0"`
+# or `extra: "--unweighted-pscbs"` to override)
 seg_extra = cfg_str("extra")
+
+# Post-`cnvkit.py fix` modal-masked multiscale GC LOESS drift correction (WES only;
+# auto-disabled in WGS mode). Fits strictly on autosomal modal on-target windows and
+# transfers the Target-fitted 100 kb + 1 Mb regional GC curves to Antitarget bins.
+loess_denoise = cfg_bool("loess_denoise", True) and (not wgs_mode)
+loess_mode = cfg_str("loess_mode", "multiscale_gc").lower()
+if loess_mode not in ("multiscale_gc", "multiscale_soft", "local_gc"):
+    raise ValueError(
+        "Unsupported 'loess_mode': {!r}. Use 'multiscale_gc', 'multiscale_soft', or 'local_gc'.".format(
+            loess_mode
+        )
+    )
+loess_apply_broad_to_antitarget = cfg_bool("loess_apply_broad_to_antitarget", True)
+
+# Pre-computed 100 kb / 1 Mb FASTA GC tracks NPZ (auto-discovered for hg19/hg38 in referenceFiles/;
+# falls back cleanly to `genome` FASTA or rolling reference.cnn GC when absent).
+_raw_gc_tracks = cfg_str("gc_tracks")
+if _raw_gc_tracks:
+    _gtp = Path(_raw_gc_tracks)
+    if not _gtp.is_absolute():
+        _repo_gtp = Path(workflow.basedir).parent / _gtp
+        gc_tracks_file = str(_repo_gtp) if _repo_gtp.exists() else str(_gtp)
+    else:
+        gc_tracks_file = str(_gtp)
+else:
+    _gv_gc = "hg38" if "38" in cfg_str("genome_ver", "hg19").lower() else "hg19"
+    _default_gc_tracks = (
+        Path(workflow.basedir).parent / "referenceFiles" / f"gc_tracks_{_gv_gc}.npz"
+    )
+    gc_tracks_file = str(_default_gc_tracks) if _default_gc_tracks.exists() else ""
 
 # Purity/ploidy estimator selection:
 #   - `fast` (default): `estimate_purity_ploidy.py` (~1.5 s/sample, anchored on DLBCL GSM gene bodies)

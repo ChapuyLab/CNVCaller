@@ -3,16 +3,12 @@
 # =============================================================================
 # Executed by `segmentPSCBS.py` via `Rscript --no-restore --no-environ` with
 # positional CLI arguments (`commandArgs(trailingOnly = TRUE)`):
-#   args[1] : probes_fname  - tab-delimited merged bin + hetSNP table
-#   args[2] : sample_id     - sample identifier for SEG ID & PDF naming
-#   args[3] : threshold     - undoTCN threshold (numeric)
-#   args[4] : output_prefix - directory for diagnostic PDF ("" to skip)
-#   args[5] : max_workers   - max R future multisession workers (matches SLURM threads)
-#   args[6] : chr_prefix    - "chr" or "" to restore input chromosome naming
-#
-# NOTE: `tauA = 0.1` and current WES SNP-row weighting are intentionally retained
-# for now; configurable `tauA` / Paired PSCBS / bin-weight deduplication are
-# tracked in `FUTURE_TODO.md`.
+#   PSCBS_RSCRIPT  (WGS / legacy unweighted Non-Paired PSCBS):
+#     args[1..6] : probes_fname, sample_id, threshold, output_prefix, max_workers, chr_prefix
+#   WPSCBS_RSCRIPT (default WES weighted PSCBS — S1_UNW_SD):
+#     args[1..10]: probes_fname, sample_id, threshold, output_prefix, max_workers, chr_prefix,
+#                  min_width_tcn (5), r_lib_dnacopy (""), sdundo_sd_mode ("unweighted"),
+#                  sdundo_se_w0 (0.0)
 # =============================================================================
 
 PSCBS_RSCRIPT = r"""#!/usr/bin/env Rscript
@@ -204,5 +200,339 @@ write.table(
     sep = '\t',
     row.names = FALSE
 )
+unlink(rcache_dir, recursive = TRUE)
+"""
+
+
+WPSCBS_RSCRIPT = r"""#!/usr/bin/env Rscript
+
+# Clean Weighted PSCBS for WES (unique-bin weighted TCN CBS + weighted-median sdundo
+# scaled by standard unweighted trimmed.SD + per-TCN-segment DH/BAF CBS).
+# Requires patched Bioconductor DNAcopy (>= 1.86.0.9001) fixing wxperm & wtpermp.
+
+args <- commandArgs(trailingOnly = TRUE)
+if (length(args) < 6) {
+    stop("Usage: wpscbs.R <probes_fname> <sample_id> <threshold> <output_prefix> <max_workers> <chr_prefix> [min_width_tcn] [r_lib_dnacopy] [sdundo_sd_mode] [sdundo_se_w0]")
+}
+probes_fname   <- args[1]
+sample_id      <- args[2]
+undo_tcn       <- as.numeric(args[3])
+output_prefix  <- args[4]
+max_workers    <- as.integer(args[5])
+chr_prefix     <- args[6]
+min_width_tcn  <- if (length(args) >= 7 && nzchar(args[7])) as.integer(args[7]) else 5L
+r_lib_dnacopy  <- if (length(args) >= 8) args[8] else ""
+sdundo_sd_mode <- if (length(args) >= 9 && nzchar(args[9])) args[9] else "unweighted"
+sdundo_se_w0   <- if (length(args) >= 10 && nzchar(args[10])) as.numeric(args[10]) else 0.0
+
+if (is.na(min_width_tcn) || min_width_tcn < 2L) min_width_tcn <- 5L
+if (is.na(sdundo_se_w0) || sdundo_se_w0 < 0.0) sdundo_se_w0 <- 0.0
+if (is.na(max_workers) || max_workers < 1L) max_workers <- 1L
+if (nzchar(r_lib_dnacopy)) {
+    .libPaths(c(r_lib_dnacopy, .libPaths()))
+}
+
+cache_base <- if (dir.exists("/tmp") && file.access("/tmp", 2) == 0) "/tmp" else tempdir()
+rcache_dir <- tempfile("wpscbs_rcache_", tmpdir = cache_base)
+dir.create(rcache_dir, recursive = TRUE, showWarnings = FALSE)
+reg.finalizer(globalenv(), function(e) unlink(rcache_dir, recursive = TRUE), onexit = TRUE)
+Sys.setenv(R_CACHE_ROOTPATH = rcache_dir)
+
+library('DNAcopy')
+library('PSCBS')
+library('matrixStats')
+library('future')
+
+dna_ver <- as.character(packageVersion("DNAcopy"))
+if (utils::compareVersion(dna_ver, "1.86.0.9001") < 0L) {
+    stop(sprintf(
+        "Weighted PSCBS requires patched DNAcopy >= 1.86.0.9001 (loaded %s from %s). Run workflow/scripts/ensure_patched_dnacopy.py or pass --r-lib-dnacopy.",
+        dna_ver, find.package("DNAcopy")
+    ))
+}
+write(sprintf("Loaded patched DNAcopy %s from %s", dna_ver, find.package("DNAcopy")), stderr())
+
+if (requireNamespace("R.cache", quietly = TRUE)) {
+    R.cache::setCacheRootPath(rcache_dir)
+}
+set.seed(1)
+invisible(segmentByCBS(rnorm(50), alpha = 0.009, min.width = min_width_tcn))
+invisible(segmentByCBS(rnorm(50), alpha = 0.001, min.width = 5))
+
+avail <- availableCores()
+if (is.na(avail) || avail < 1L) avail <- 1L
+workers <- min(max_workers, avail, 8L)
+if (workers > 1L) {
+    if (future::supportsMulticore()) {
+        plan("multicore", workers = workers)
+    } else {
+        plan("multisession", workers = workers)
+    }
+} else {
+    plan("sequential")
+}
+
+tbl <- read.delim(probes_fname, stringsAsFactors = FALSE)
+tbl$chromosome <- as.character(tbl$chromosome)
+if (!is.null(tbl$weight) && (sum(!is.na(tbl$weight)) > 0)) {
+    tbl <- tbl[!is.na(tbl$weight) & (tbl$weight > 0), ]
+} else {
+    tbl$weight <- 1.0
+}
+if (sum(is.na(tbl$logR)) > 0) {
+    tbl <- tbl[!is.na(tbl$logR), ]
+}
+if (nrow(tbl) == 0) {
+    stop("No valid probe rows remaining after weight/logR filtering.")
+}
+
+names(tbl) <- c('chromosome', 'x', 'logR', 'betaT', 'gene', 'weight', 'depth', 'bin_start', 'bin_end')
+tbl$chromosome <- as.integer(tbl$chromosome)
+
+# Step 0: Decouple unique bins (1 row/bin for TCN; zero SNP-density bias) and hetSNPs (for DH/BAF)
+bin_key <- paste(tbl$chromosome, tbl$bin_start, tbl$bin_end, sep = "_")
+first_idx <- !duplicated(bin_key)
+bins_df <- tbl[first_idx, c("chromosome", "bin_start", "bin_end", "logR", "weight"), drop = FALSE]
+bins_df$x <- floor((bins_df$bin_start + bins_df$bin_end) / 2)
+ord_b <- order(bins_df$chromosome, bins_df$x, bins_df$bin_start, bins_df$bin_end)
+bins_df <- bins_df[ord_b, , drop = FALSE]
+rownames(bins_df) <- NULL
+bins_df$CT <- pmax(pmin(bins_df$logR, 4.0), -4.0)
+bins_df$w  <- pmin(pmax(bins_df$weight, 1e-6), 1.0)
+
+tauA <- 0.04
+snp_ok <- !is.na(tbl$betaT) & (tbl$betaT > tauA) & (tbl$betaT < (1.0 - tauA))
+snps_df <- tbl[snp_ok, c("chromosome", "x", "betaT"), drop = FALSE]
+if (nrow(snps_df) > 0) {
+    snps_df <- snps_df[order(snps_df$chromosome, snps_df$x), , drop = FALSE]
+    rownames(snps_df) <- NULL
+    snps_df$rho <- 2.0 * abs(snps_df$betaT - 0.5)
+}
+
+# Genome-wide trimmed SDs (both unweighted DNAcopy scale and harmonic pair-weighted scale)
+auto_ch <- intersect(unique(bins_df$chromosome), 1:22)
+use_ch  <- if (length(auto_ch) > 0) auto_ch else unique(bins_df$chromosome)
+d_list  <- list()
+wp_list <- list()
+for (ch in use_ch) {
+    idx_c <- which(bins_df$chromosome == ch)
+    if (length(idx_c) >= 2L) {
+        ct_c <- bins_df$CT[idx_c]
+        w_c  <- bins_df$w[idx_c]
+        x_c  <- bins_df$x[idx_c]
+        adj_ok <- (diff(x_c) < 1e6)
+        if (any(adj_ok)) {
+            d_c  <- abs(diff(ct_c))[adj_ok]
+            wl   <- w_c[-length(w_c)][adj_ok]
+            wr   <- w_c[-1L][adj_ok]
+            wp_c <- (2.0 * wl * wr) / (wl + wr)
+            d_list[[as.character(ch)]]  <- d_c
+            wp_list[[as.character(ch)]] <- wp_c
+        }
+    }
+}
+d_all  <- unlist(d_list, use.names = FALSE)
+wp_all <- unlist(wp_list, use.names = FALSE)
+trim <- 0.025
+infl <- tryCatch(DNAcopy:::inflfact(trim), error = function(e) 1.19662)
+if (length(d_all) >= 20L && sum(wp_all) > 0) {
+    oo <- order(d_all)
+    d_ord <- d_all[oo]
+    wp_ord <- wp_all[oo]
+    keep <- cumsum(wp_ord) <= ((1.0 - 2.0 * trim) * sum(wp_ord))
+    if (sum(keep) < 10L) keep[seq_len(min(10L, length(keep)))] <- TRUE
+    w_trimmed_sd <- sqrt(infl * sum(wp_ord[keep] * (d_ord[keep]^2)) / (2.0 * sum(wp_ord[keep])))
+} else {
+    w_trimmed_sd <- sqrt(DNAcopy:::trimmed.variance(bins_df$CT, trim))
+}
+unw_trimmed_sd <- sqrt(DNAcopy:::trimmed.variance(bins_df$CT, trim))
+
+# Step 1: Weighted TCN CBS (undo = 0) on unique bins
+set.seed(0xA5EED)
+gaps <- findLargeGaps(bins_df[, c("chromosome", "x")], minLength = 1e+06)
+knownSegments <- gapsToSegments(gaps)
+
+tcn_fit <- segmentByCBS(
+    y = bins_df$CT,
+    chromosome = bins_df$chromosome,
+    x = bins_df$x,
+    w = bins_df$w,
+    alpha = 0.009,
+    undo = 0,
+    min.width = min_width_tcn,
+    knownSegments = knownSegments,
+    joinSegments = TRUE
+)
+
+sr <- tcn_fit$segRows
+out_raw <- tcn_fit$output
+is_sep <- is.na(sr$startRow) | is.na(sr$endRow) | is.na(out_raw$mean)
+block_ids <- cumsum(is_sep)
+ok <- !is_sep
+if (!any(ok)) {
+    stop("Weighted TCN CBS produced zero valid segments.")
+}
+
+fit_index <- tcn_fit$data$index
+seg_ch   <- out_raw$chromosome[ok]
+seg_blk  <- block_ids[ok]
+seg_sfit <- sr$startRow[ok]
+seg_efit <- sr$endRow[ok]
+n_tcn_raw <- length(seg_ch)
+
+# Step 2: Weighted-median sdundo within each contiguous knownSegments block
+sd_base <- if (sdundo_sd_mode == "unweighted") unw_trimmed_sd else w_trimmed_sd
+change_cutoff <- undo_tcn * sd_base
+merged_ch   <- integer(0)
+merged_sfit <- integer(0)
+merged_efit <- integer(0)
+
+for (b in unique(seg_blk)) {
+    bi <- which(seg_blk == b)
+    s_vec <- seg_sfit[bi]
+    e_vec <- seg_efit[bi]
+    ch_b  <- seg_ch[bi[1L]]
+    if (length(s_vec) > 1L && change_cutoff > 0) {
+        wmeds <- vapply(seq_along(s_vec), function(k) {
+            ridx <- fit_index[s_vec[k]:e_vec[k]]
+            matrixStats::weightedMedian(bins_df$CT[ridx], w = bins_df$w[ridx], interpolate = TRUE, na.rm = TRUE)
+        }, numeric(1))
+        wsums <- vapply(seq_along(s_vec), function(k) {
+            ridx <- fit_index[s_vec[k]:e_vec[k]]
+            sum(bins_df$w[ridx], na.rm = TRUE)
+        }, numeric(1))
+        repeat {
+            k <- length(s_vec)
+            if (k <= 1L) break
+            diffs <- abs(diff(wmeds))
+            if (sdundo_se_w0 > 0) {
+                wmin <- pmax(pmin(wsums[-k], wsums[-1L]), 1e-6)
+                eff_cut <- change_cutoff * sqrt(1.0 + sdundo_se_w0 / wmin)
+            } else {
+                eff_cut <- rep(change_cutoff, k - 1L)
+            }
+            ratios <- diffs / pmax(eff_cut, 1e-9)
+            min_r <- min(ratios, na.rm = TRUE)
+            if (!is.finite(min_r) || min_r >= 1.0) break
+            j <- which.min(ratios)
+            e_vec[j] <- e_vec[j + 1L]
+            s_vec <- s_vec[-(j + 1L)]
+            e_vec <- e_vec[-(j + 1L)]
+            ridx_m <- fit_index[s_vec[j]:e_vec[j]]
+            wmeds[j] <- matrixStats::weightedMedian(bins_df$CT[ridx_m], w = bins_df$w[ridx_m], interpolate = TRUE, na.rm = TRUE)
+            wsums[j] <- sum(bins_df$w[ridx_m], na.rm = TRUE)
+            wmeds <- wmeds[-(j + 1L)]
+            wsums <- wsums[-(j + 1L)]
+        }
+    }
+    merged_ch   <- c(merged_ch, rep(ch_b, length(s_vec)))
+    merged_sfit <- c(merged_sfit, s_vec)
+    merged_efit <- c(merged_efit, e_vec)
+}
+n_tcn_undone <- length(merged_ch)
+
+# Step 3: Per-TCN-segment DH/BAF CBS (alphaDH = 0.001, min.width = 5)
+plan("sequential")
+snps_by_ch <- if (nrow(snps_df) > 0) split(snps_df, snps_df$chromosome) else list()
+
+final_ch   <- integer(0)
+final_st   <- numeric(0)
+final_en   <- numeric(0)
+final_nloc <- integer(0)
+final_mean <- numeric(0)
+
+add_bin_segment <- function(ch_val, ridx) {
+    if (length(ridx) == 0L) return(NULL)
+    final_ch   <<- c(final_ch, ch_val)
+    final_st   <<- c(final_st, min(bins_df$bin_start[ridx], na.rm = TRUE))
+    final_en   <<- c(final_en, max(bins_df$bin_end[ridx], na.rm = TRUE))
+    final_nloc <<- c(final_nloc, length(ridx))
+    final_mean <<- c(final_mean, weighted.mean(bins_df$logR[ridx], bins_df$w[ridx], na.rm = TRUE))
+}
+
+set.seed(0xA5EED + 1L)
+for (j in seq_along(merged_ch)) {
+    ch_j <- merged_ch[j]
+    ridx <- fit_index[merged_sfit[j]:merged_efit[j]]
+    seg_lo <- min(bins_df$bin_start[ridx], na.rm = TRUE)
+    seg_hi <- max(bins_df$bin_end[ridx], na.rm = TRUE)
+
+    ch_snps <- snps_by_ch[[as.character(ch_j)]]
+    did_split <- FALSE
+    if (!is.null(ch_snps) && nrow(ch_snps) >= 10L && length(ridx) >= 2L) {
+        in_seg <- (ch_snps$x >= seg_lo) & (ch_snps$x <= seg_hi)
+        if (sum(in_seg) >= 10L) {
+            sub_snps <- ch_snps[in_seg, , drop = FALSE]
+            dh_fit <- tryCatch(
+                segmentByCBS(
+                    y = sub_snps$rho,
+                    chromosome = sub_snps$chromosome,
+                    x = sub_snps$x,
+                    alpha = 0.001,
+                    min.width = 5L,
+                    undo = 0,
+                    joinSegments = TRUE
+                ),
+                error = function(e) NULL
+            )
+            if (!is.null(dh_fit) && !is.null(dh_fit$output) && nrow(dh_fit$output) > 1L) {
+                dh_out <- dh_fit$output[!is.na(dh_fit$output$mean), , drop = FALSE]
+                if (nrow(dh_out) > 1L) {
+                    bpts <- sort(unique(dh_out$end[-nrow(dh_out)]))
+                    bx <- bins_df$x[ridx]
+                    grp <- findInterval(bx, bpts, rightmost.closed = TRUE)
+                    ug <- unique(grp)
+                    if (length(ug) > 1L) {
+                        for (g in ug) {
+                            add_bin_segment(ch_j, ridx[grp == g])
+                        }
+                        did_split <- TRUE
+                    }
+                }
+            }
+        }
+    }
+    if (!did_split) {
+        add_bin_segment(ch_j, ridx)
+    }
+}
+
+write(sprintf(
+    "WPSCBS summary (min.width=%d, sd=%s, w0=%.1f): w_trimmed_sd=%.4f (unweighted=%.4f), undo_tcn=%.3f, cutoff=%.4f | segs: raw=%d -> sdundo=%d -> final_dh=%d",
+    min_width_tcn, sdundo_sd_mode, sdundo_se_w0, w_trimmed_sd, unw_trimmed_sd, undo_tcn, change_cutoff, n_tcn_raw, n_tcn_undone, length(final_ch)
+), stderr())
+
+if (length(final_ch) == 0L) {
+    stop("Weighted PSCBS produced zero final segments.")
+}
+
+if (length(final_ch) > 1L) {
+    for (i in 2:length(final_ch)) {
+        if (final_ch[i] == final_ch[i - 1L] && final_en[i - 1L] >= final_st[i]) {
+            final_st[i] <- final_en[i - 1L] + 1
+            if (final_st[i] > final_en[i]) {
+                final_en[i] <- final_st[i]
+            }
+        }
+    }
+}
+
+ch_str <- as.character(final_ch)
+ch_str[ch_str == "23"] <- "X"
+ch_str[ch_str == "24"] <- "Y"
+if (nzchar(chr_prefix)) {
+    ch_str <- paste0(chr_prefix, ch_str)
+}
+
+res_df <- data.frame(
+    ID = sample_id,
+    chromosome = ch_str,
+    loc.start = final_st,
+    loc.end = final_en,
+    tcnNbrOfLoci = final_nloc,
+    seg.mean = final_mean,
+    stringsAsFactors = FALSE
+)
+write.table(res_df, '', sep = '\t', row.names = FALSE)
 unlink(rcache_dir, recursive = TRUE)
 """

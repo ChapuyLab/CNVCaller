@@ -32,6 +32,7 @@ from cnvlib.cnary import CopyNumArray as CNA
 from cnvlib.segmentation import core, params, smoothing
 from cnvlib.vary import VariantArray
 import PSCBS
+from ensure_patched_dnacopy import ensure_patched_dnacopy
 
 if TYPE_CHECKING:
     from cnvlib.vary import VariantArray
@@ -134,42 +135,59 @@ def drop_low_coverage_run_aware(
         chrom_med = float(np.median(finite_l2)) if len(finite_l2) else -np.inf
 
         if low.any() and len(l2) >= min_run and chrom_med > -10.0:
-            eff_deep_thresh = min(deep_thresh, chrom_med + deep_thresh)
-            deep = (~is_nan) & (l2 <= eff_deep_thresh)
             is_targ = (
                 ~subarr["gene"].isin(OFFTARGET_LABELS).to_numpy()
                 if "gene" in subarr
                 else np.ones(len(l2), dtype=bool)
             )
+            # In WES mode (`require_target=True`), evaluate deep-deletion runs strictly
+            # on on-target bins relative to their local rolling median, and NEVER rescue
+            # zero-coverage Antitarget bins (which otherwise flood high-purity cn=1 arms
+            # with spurious -4.0 micro-deletions).
+            eval_idx = np.flatnonzero(is_targ) if require_target else np.arange(len(l2))
             protected = np.zeros(len(l2), dtype=bool)
-            n = len(deep)
-            i = 0
-            while i < n:
-                if not deep[i]:
-                    i += 1
-                    continue
-                j = i + 1
-                count = 1
-                gap = 0
-                last_deep = i
-                while j < n:
-                    if deep[j]:
-                        count += 1
-                        last_deep = j
-                        gap = 0
-                        j += 1
-                    elif gap < max_gap:
-                        gap += 1
-                        j += 1
-                    else:
-                        break
-                if count >= min_run and (
-                    (not require_target)
-                    or bool((deep[i : last_deep + 1] & is_targ[i : last_deep + 1]).any())
-                ):
-                    protected[i : last_deep + 1] = True
-                i = last_deep + 1
+            if len(eval_idx) >= min_run:
+                ev_l2 = l2[eval_idx]
+                ev_nan = is_nan[eval_idx]
+                ev_low = low[eval_idx]
+                ev_med_ser = (
+                    pd.Series(np.where(ev_nan | ev_low, np.nan, ev_l2))
+                    .rolling(201, center=True, min_periods=1)
+                    .median()
+                    .bfill()
+                    .ffill()
+                    .fillna(chrom_med)
+                    .to_numpy(dtype=float)
+                )
+                eff_deep_arr = np.minimum(deep_thresh, ev_med_ser + deep_thresh)
+                ev_deep = (~ev_nan) & (ev_l2 <= eff_deep_arr)
+                n_ev = len(ev_deep)
+                i = 0
+                while i < n_ev:
+                    if not ev_deep[i]:
+                        i += 1
+                        continue
+                    j = i + 1
+                    count = 1
+                    gap = 0
+                    last_deep = i
+                    while j < n_ev:
+                        if ev_deep[j]:
+                            count += 1
+                            last_deep = j
+                            gap = 0
+                            j += 1
+                        elif gap < max_gap:
+                            gap += 1
+                            j += 1
+                        else:
+                            break
+                    if count >= min_run:
+                        protected[eval_idx[i : last_deep + 1]] = True
+                    i = last_deep + 1
             rescued = low & (~is_nan) & protected
+            if require_target:
+                rescued = rescued & is_targ
             if rescued.any():
                 l2[rescued] = floor_log2
                 out.data.loc[idx, "log2"] = l2
@@ -220,6 +238,131 @@ def drop_outliers(cnarr: CNA, width: int, factor: float, min_run: int = 4) -> CN
             "\n..." if n_outliers > 20 else "",
         )
     return cnarr[~outlier_mask.to_numpy()]
+
+
+def merge_desert_segments(
+    segments: CNA,
+    cnarr: CNA,
+    max_targets: int = 0,
+    max_len: int = 5_000_000,
+    flank_tol: float = 0.15,
+) -> tuple[CNA, int]:
+    """Absorb short WES off-target desert segments into adjacent target-bearing segments.
+
+    A segment on a chromosome with at least one on-target bin is absorbed if it contains
+    at most `max_targets` on-target bins (default 0: strictly zero captured exons) and is
+    shorter than `max_len` bp (default 5 Mb). Absorbing segments do not inherit the desert's
+    noisy off-target log2; if both flanking target-bearing segments share the same CN state
+    (`|log2_left - log2_right| < flank_tol`), they are stitched into one continuous segment.
+    """
+    if max_targets < 0 or len(segments) <= 1:
+        return segments, 0
+
+    cdata = cnarr.data.reset_index(drop=True)
+    is_targ = ~cdata["gene"].isin(OFFTARGET_LABELS).to_numpy()
+    if not np.any(is_targ):
+        # Chromosome has no on-target bins at all (e.g., unbaited contig): leave untouched
+        return segments, 0
+
+    b_mids = (cdata["start"].to_numpy() + cdata["end"].to_numpy()) // 2
+    b_wts = cdata["weight"].to_numpy() if "weight" in cdata.columns else np.ones(len(cdata))
+    t_mids = b_mids[is_targ]
+    t_wts = b_wts[is_targ]
+    t_order = np.argsort(t_mids)
+    t_mids_sorted = t_mids[t_order]
+    t_wts_sorted = t_wts[t_order]
+
+    sdata = segments.data.reset_index(drop=True)
+    recs = []
+    for row in sdata.itertuples(index=False):
+        st, en = int(row.start), int(row.end)
+        idx_l = int(np.searchsorted(t_mids_sorted, st, side="left"))
+        idx_r = int(np.searchsorted(t_mids_sorted, en, side="right"))
+        nt = idx_r - idx_l
+        tw = float(t_wts_sorted[idx_l:idx_r].sum()) if nt > 0 else 0.0
+        recs.append(
+            {
+                "chromosome": row.chromosome,
+                "start": st,
+                "end": en,
+                "log2": float(row.log2),
+                "probes": int(row.probes),
+                "n_targ": nt,
+                "t_wt": max(tw, 1e-6),
+            }
+        )
+
+    n_merged = 0
+    changed = True
+    while changed and len(recs) > 1:
+        changed = False
+        for i, r in enumerate(recs):
+            if r["n_targ"] <= max_targets and (r["end"] - r["start"]) < max_len:
+                has_l = i > 0
+                has_r = i < len(recs) - 1
+                if has_l and has_r:
+                    left, right = recs[i - 1], recs[i + 1]
+                    l_real = left["n_targ"] > max_targets
+                    r_real = right["n_targ"] > max_targets
+                    if l_real and r_real and abs(left["log2"] - right["log2"]) < flank_tol:
+                        w_sum = left["t_wt"] + right["t_wt"]
+                        left["end"] = right["end"]
+                        left["log2"] = (
+                            left["log2"] * left["t_wt"] + right["log2"] * right["t_wt"]
+                        ) / w_sum
+                        left["probes"] += r["probes"] + right["probes"]
+                        left["n_targ"] += r["n_targ"] + right["n_targ"]
+                        left["t_wt"] = w_sum
+                        del recs[i : i + 2]
+                    else:
+                        if l_real and not r_real:
+                            pick_l = True
+                        elif r_real and not l_real:
+                            pick_l = False
+                        else:
+                            pick_l = abs(left["log2"] - r["log2"]) <= abs(right["log2"] - r["log2"])
+                        if pick_l:
+                            left["end"] = r["end"]
+                            left["probes"] += r["probes"]
+                            left["n_targ"] += r["n_targ"]
+                        else:
+                            right["start"] = r["start"]
+                            right["probes"] += r["probes"]
+                            right["n_targ"] += r["n_targ"]
+                        del recs[i]
+                elif has_l:
+                    recs[i - 1]["end"] = r["end"]
+                    recs[i - 1]["probes"] += r["probes"]
+                    recs[i - 1]["n_targ"] += r["n_targ"]
+                    del recs[i]
+                elif has_r:
+                    recs[i + 1]["start"] = r["start"]
+                    recs[i + 1]["probes"] += r["probes"]
+                    recs[i + 1]["n_targ"] += r["n_targ"]
+                    del recs[i]
+                n_merged += 1
+                changed = True
+                break
+
+    if n_merged == 0:
+        return segments, 0
+
+    out_df = pd.DataFrame(
+        [
+            {
+                "chromosome": r["chromosome"],
+                "start": r["start"],
+                "end": r["end"],
+                "gene": "-",
+                "log2": r["log2"],
+                "probes": r["probes"],
+            }
+            for r in recs
+        ]
+    )
+    out_cna = segments.as_dataframe(out_df)
+    out_cna.meta = segments.meta.copy()
+    return out_cna, n_merged
 
 
 def transfer_fields(
@@ -474,7 +617,13 @@ def merge_logR_baf_wgs(cnr_df: pd.DataFrame, vcf_df: pd.DataFrame) -> pd.DataFra
     ]
 
 
-def merge_logR_baf(cnr_df: pd.DataFrame, vcf_df: Optional[pd.DataFrame], wgs_mode: bool) -> pd.DataFrame:
+def merge_logR_baf(
+    cnr_df: pd.DataFrame,
+    vcf_df: Optional[pd.DataFrame],
+    wgs_mode: bool,
+    antitarget_min: float = -4.0,
+    antitarget_max: float = 1.2,
+) -> pd.DataFrame:
     """Merge 0-indexed bins and variants, map canonical chroms to ints, and shift to 1-indexed for R."""
     if wgs_mode:
         pscbs_df = merge_logR_baf_wgs(cnr_df, vcf_df)
@@ -505,13 +654,15 @@ def merge_logR_baf(cnr_df: pd.DataFrame, vcf_df: Optional[pd.DataFrame], wgs_mod
     pscbs_df["bin_start"] = pscbs_df["bin_start"] + 1
     pscbs_df["x"] = pscbs_df["x"] + 1
 
-    # Keep all on-target bins; symmetrically bound off-target Antitarget bins to [-4.0, 4.0]
-    # so rescued focal homdel bins (-4.0) and real high-level focal amplicons survive.
+    # Keep all on-target bins; asymmetrically bound off-target Antitarget bins to
+    # [antitarget_min, antitarget_max] (default [-4.0, +1.2]): retains intronic homdel bins
+    # (e.g., CDKN2A down to -4.0) and arm-level CN=3/4 gains while filtering positive off-target
+    # capture/PoN spikes (> +1.2) that otherwise create spurious focal amplifications.
     is_target = ~pscbs_df["gene"].isin(OFFTARGET_LABELS)
     if wgs_mode:
         pscbs_df = pscbs_df[pscbs_df["logR"].between(-5.0, 7.0)]
     else:
-        pscbs_df = pscbs_df[is_target | pscbs_df["logR"].between(-4.0, 4.0)]
+        pscbs_df = pscbs_df[is_target | pscbs_df["logR"].between(antitarget_min, antitarget_max)]
 
     pscbs_df = pscbs_df.sort_values(["chromosome", "x"]).reset_index(drop=True)
     return pscbs_df
@@ -525,14 +676,13 @@ def _compute_wave_adaptive_threshold(
     block_size: int = 50,
     wgs_mode: bool = False,
 ) -> tuple[float, dict]:
-    """Scale PSCBS undoTCN upward for regional GC/FFPE waves OR elevated target-bin FFPE noise.
+    """Scale PSCBS undoTCN upward for regional GC/FFPE waves (pure wave-adaptive scaling).
 
     Measures `all_diff_sd` (lag-1 diff MAD / sqrt(2) across autosomal bins), `targ_diff_sd`
-    (lag-1 diff MAD / sqrt(2) across on-target bins, capturing short-range FFPE bin noise),
-    and `wave_sd` (lag-1 diff MAD / sqrt(2) across non-overlapping 50-bin target medians).
-    Clean frozen/FFPE samples (`targ_diff_sd <= 0.18`) stay near `base_threshold` (1.5),
-    preserving focal deletions (e.g. CDKN2A); wavy or noisy FFPE samples scale up to
-    `min(max_threshold, max(wave_mult * wave_sd / all_diff_sd, base + 22*(targ_sd - 0.18)))`.
+    (logged diagnostically across on-target bins), and `wave_sd` (lag-1 diff MAD / sqrt(2)
+    across non-overlapping 50-bin target medians). Because PSCBS already multiplies `undoTCN`
+    by bin-level SD, scaling strictly by `wave_mult * wave_sd / all_diff_sd` suppresses broad
+    GC/FFPE waves without double-counting bin noise or erasing focal CDKN2A/REL alterations.
     """
     stats = {
         "mode": "wgs_fixed" if (wgs_mode or wave_mult <= 0.0) else "wave_adaptive",
@@ -589,9 +739,8 @@ def _compute_wave_adaptive_threshold(
 
     ratio = wave_sd / all_diff_sd
     wave_t = float(wave_mult) * ratio
-    noise_t = float(base_threshold) + max(0.0, (targ_diff_sd - 0.18) * 22.0)
     cap = max(float(base_threshold), float(max_threshold))
-    eff_t = round(min(cap, max(float(base_threshold), wave_t, noise_t)), 3)
+    eff_t = round(min(cap, max(float(base_threshold), wave_t)), 3)
     stats.update(
         {
             "all_diff_sd": round(all_diff_sd, 4),
@@ -599,13 +748,12 @@ def _compute_wave_adaptive_threshold(
             "wave50_sd": round(wave_sd, 4),
             "wave_ratio": round(ratio, 4),
             "wave_t": round(wave_t, 3),
-            "noise_t": round(noise_t, 3),
             "undo_tcn": eff_t,
         }
     )
     logging.info(
         "Wave-adaptive undoTCN: base=%.2f, all_diff_sd=%.3f, targ_diff_sd=%.3f, wave%d_sd=%.3f "
-        "(ratio=%.2f, wave_t=%.2f, noise_t=%.2f) -> undoTCN=%.2f",
+        "(ratio=%.2f, wave_t=%.2f) -> undoTCN=%.2f",
         base_threshold,
         all_diff_sd,
         targ_diff_sd,
@@ -613,8 +761,166 @@ def _compute_wave_adaptive_threshold(
         wave_sd,
         ratio,
         wave_t,
-        noise_t,
         eff_t,
+    )
+    return eff_t, stats
+
+
+def _weighted_median_np(vals: np.ndarray, weights: np.ndarray) -> float:
+    ok = np.isfinite(vals) & np.isfinite(weights) & (weights > 0)
+    if not np.any(ok):
+        return float(np.nanmedian(vals))
+    v = vals[ok]
+    w = weights[ok]
+    order = np.argsort(v)
+    v = v[order]
+    w = w[order]
+    cw = np.cumsum(w)
+    idx = int(np.searchsorted(cw, 0.5 * cw[-1]))
+    return float(v[min(idx, len(v) - 1)])
+
+
+def _apply_empirical_ivw_antitarget(var_df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """Scale WES off-target bin weights by empirical (targ_var / anti_var) clipped to [0.01, 1.0]."""
+    auto = var_df[var_df["chromosome"].between(1, 22)].drop_duplicates(
+        subset=["chromosome", "bin_start"]
+    )
+    is_t = ~auto["gene"].isin(OFFTARGET_LABELS).to_numpy()
+    if int(is_t.sum()) < 200 or int((~is_t).sum()) < 200:
+        return var_df, {"ivw_applied": False, "ivw_anti_scale": 1.0}
+
+    def _class_diff_sd(sub_df):
+        parts = []
+        for _, g in sub_df.groupby("chromosome", sort=False):
+            if len(g) >= 10:
+                parts.append(np.diff(g["logR"].to_numpy(dtype=float).clip(-4.0, 4.0)))
+        if not parts:
+            return np.nan
+        d = np.concatenate(parts)
+        med = np.median(d)
+        return float(np.median(np.abs(d - med)) * 1.4826 / np.sqrt(2.0))
+
+    t_sd = _class_diff_sd(auto[is_t])
+    a_sd = _class_diff_sd(auto[~is_t])
+    if not (np.isfinite(t_sd) and np.isfinite(a_sd) and t_sd > 0 and a_sd > 0):
+        return var_df, {"ivw_applied": False, "ivw_anti_scale": 1.0}
+
+    med_wt_t = float(auto.loc[is_t, "weight"].median())
+    med_wt_a = float(auto.loc[~is_t, "weight"].median())
+    target_ratio = float(np.clip((t_sd / a_sd) ** 2, 0.01, 1.0))
+    cur_ratio = max(med_wt_a / max(med_wt_t, 1e-6), 1e-3)
+    scale = float(np.clip(target_ratio / cur_ratio, 0.01, 1.0))
+
+    out = var_df.copy()
+    is_anti_row = out["gene"].isin(OFFTARGET_LABELS).to_numpy()
+    out.loc[is_anti_row, "weight"] = np.clip(
+        out.loc[is_anti_row, "weight"].to_numpy(dtype=float) * scale, 1e-5, 1.0
+    )
+    info = {
+        "ivw_applied": True,
+        "ivw_targ_sd": round(t_sd, 4),
+        "ivw_anti_sd": round(a_sd, 4),
+        "ivw_target_ratio": round(target_ratio, 4),
+        "ivw_anti_scale": round(scale, 4),
+    }
+    logging.info(
+        "Empirical IVW Antitarget calibration: targ_sd=%.3f, anti_sd=%.3f -> target_ratio=%.3f (scale=%.3f)",
+        t_sd, a_sd, target_ratio, scale,
+    )
+    return out, info
+
+
+def _compute_wave_adaptive_threshold_weighted(
+    var_df: pd.DataFrame,
+    base_threshold: float = 1.5,
+    wave_mult: float = 7.0,
+    max_threshold: float = 6.0,
+    block_size: int = 50,
+    wgs_mode: bool = False,
+) -> tuple[float, dict]:
+    """Weighted wave-adaptive undoTCN scaling for WES WPSCBS."""
+    stats = {
+        "mode": "wgs_fixed" if (wgs_mode or wave_mult <= 0.0) else "wave_adaptive_weighted",
+        "base_threshold": float(base_threshold),
+        "all_diff_sd": None,
+        "w_diff_sd": None,
+        "targ_diff_sd": None,
+        "wave50_sd": None,
+        "wave_ratio": None,
+        "undo_tcn": float(base_threshold),
+    }
+    if wgs_mode or wave_mult <= 0.0:
+        return float(base_threshold), stats
+
+    auto = var_df[var_df["chromosome"].between(1, 22)].drop_duplicates(
+        subset=["chromosome", "bin_start"]
+    )
+    if len(auto) < block_size * 4:
+        return float(base_threshold), stats
+
+    ct = auto["logR"].to_numpy(dtype=float).clip(-4.0, 4.0)
+    wt = np.clip(auto["weight"].to_numpy(dtype=float), 1e-6, 1.0)
+    chroms = auto["chromosome"].to_numpy()
+    is_target = ~auto["gene"].isin(OFFTARGET_LABELS).to_numpy()
+
+    all_diffs, w_diffs, w_pairs, targ_diffs, block_diffs = [], [], [], [], []
+    for ch in np.unique(chroms):
+        mask = chroms == ch
+        c_ct = ct[mask]
+        c_wt = wt[mask]
+        if len(c_ct) >= 10:
+            dc = np.diff(c_ct)
+            wp = (2.0 * c_wt[:-1] * c_wt[1:]) / (c_wt[:-1] + c_wt[1:])
+            all_diffs.append(dc)
+            w_diffs.append(dc)
+            w_pairs.append(wp)
+        t_ct = c_ct[is_target[mask]]
+        if len(t_ct) >= 10:
+            targ_diffs.append(np.diff(t_ct))
+        n_blk = len(t_ct) // block_size
+        if n_blk >= 4:
+            meds = np.median(t_ct[: n_blk * block_size].reshape(n_blk, block_size), axis=1)
+            block_diffs.append(np.diff(meds))
+
+    if not all_diffs or not block_diffs:
+        return float(base_threshold), stats
+
+    def _diff_sd(parts):
+        d = np.concatenate(parts)
+        med = np.median(d)
+        return float(np.median(np.abs(d - med)) * 1.4826 / np.sqrt(2.0))
+
+    d_all = np.concatenate(w_diffs)
+    wp_all = np.concatenate(w_pairs)
+    w_med = _weighted_median_np(d_all, wp_all)
+    w_mad = _weighted_median_np(np.abs(d_all - w_med), wp_all)
+    w_diff_sd = float(w_mad * 1.4826 / np.sqrt(2.0))
+
+    all_diff_sd = _diff_sd(all_diffs)
+    targ_diff_sd = _diff_sd(targ_diffs) if targ_diffs else all_diff_sd
+    wave_sd = _diff_sd(block_diffs)
+    if w_diff_sd <= 0.0:
+        return float(base_threshold), stats
+
+    ratio = wave_sd / w_diff_sd
+    wave_t = float(wave_mult) * ratio
+    cap = max(float(base_threshold), float(max_threshold))
+    eff_t = round(min(cap, max(float(base_threshold), wave_t)), 3)
+    stats.update(
+        {
+            "all_diff_sd": round(all_diff_sd, 4),
+            "w_diff_sd": round(w_diff_sd, 4),
+            "targ_diff_sd": round(targ_diff_sd, 4),
+            "wave50_sd": round(wave_sd, 4),
+            "wave_ratio": round(ratio, 4),
+            "wave_t": round(wave_t, 3),
+            "undo_tcn": eff_t,
+        }
+    )
+    logging.info(
+        "Weighted wave-adaptive undoTCN: base=%.2f, w_diff_sd=%.3f, all_diff_sd=%.3f, "
+        "targ_diff_sd=%.3f, wave%d_sd=%.3f (ratio=%.2f, wave_t=%.2f) -> undoTCN=%.2f",
+        base_threshold, w_diff_sd, all_diff_sd, targ_diff_sd, block_size, wave_sd, ratio, wave_t, eff_t,
     )
     return eff_t, stats
 
@@ -636,6 +942,16 @@ def do_segmentation(
     base_threshold: float = 1.5,
     wave_mult: float = 7.0,
     max_threshold: float = 6.0,
+    antitarget_min: float = -4.0,
+    antitarget_max: float = 1.2,
+    merge_desert_max_targets: int = 0,
+    merge_desert_max_len: int = 5_000_000,
+    weighted_pscbs: bool = True,
+    ivw_antitarget: bool = True,
+    min_width: int = 5,
+    sdundo_sd_mode: str = "unweighted",
+    sdundo_se_w0: float = 0.0,
+    r_lib_dnacopy: str = "",
 ):
     """Infer copy number segments from the given coverage table."""
     if method not in SEGMENT_METHODS:
@@ -683,6 +999,16 @@ def do_segmentation(
         base_threshold=base_threshold,
         wave_mult=wave_mult,
         max_threshold=max_threshold,
+        antitarget_min=antitarget_min,
+        antitarget_max=antitarget_max,
+        merge_desert_max_targets=merge_desert_max_targets,
+        merge_desert_max_len=merge_desert_max_len,
+        weighted_pscbs=weighted_pscbs,
+        ivw_antitarget=ivw_antitarget,
+        min_width=min_width,
+        sdundo_sd_mode=sdundo_sd_mode,
+        sdundo_se_w0=sdundo_se_w0,
+        r_lib_dnacopy=r_lib_dnacopy,
     )
     if save_dataframe:
         cna, rstr = cna
@@ -711,6 +1037,16 @@ def _do_segmentation(
     base_threshold: float = 1.5,
     wave_mult: float = 7.0,
     max_threshold: float = 6.0,
+    antitarget_min: float = -4.0,
+    antitarget_max: float = 1.2,
+    merge_desert_max_targets: int = 0,
+    merge_desert_max_len: int = 5_000_000,
+    weighted_pscbs: bool = True,
+    ivw_antitarget: bool = True,
+    min_width: int = 5,
+    sdundo_sd_mode: str = "unweighted",
+    sdundo_se_w0: float = 0.0,
+    r_lib_dnacopy: str = "",
 ):
     """Filter bins, invoke R PSCBS via CLI arguments, and transfer fields per chromosome."""
     if not len(cnarr):
@@ -756,17 +1092,43 @@ def _do_segmentation(
     if not len(filtered_cn):
         return (filtered_cn, "") if save_dataframe else filtered_cn
 
-    rscript = {"pscbs": PSCBS.PSCBS_RSCRIPT}[method]
+    use_wpscbs = bool((method == "pscbs") and weighted_pscbs and (not wgs_mode))
+    rscript = PSCBS.WPSCBS_RSCRIPT if use_wpscbs else {"pscbs": PSCBS.PSCBS_RSCRIPT}[method]
 
     # Merge 0-indexed bins and variants (safe when variants is None), then shift to 1-indexed
     vcf_df = variants.data if variants is not None else None
-    var_df = merge_logR_baf(filtered_cn.data, vcf_df, wgs_mode)
+    var_df = merge_logR_baf(
+        filtered_cn.data,
+        vcf_df,
+        wgs_mode,
+        antitarget_min=antitarget_min,
+        antitarget_max=antitarget_max,
+    )
+
+    ivw_info = {"ivw_applied": False, "ivw_anti_scale": 1.0}
+    if use_wpscbs and ivw_antitarget:
+        var_df, ivw_info = _apply_empirical_ivw_antitarget(var_df)
+
+    resolved_dnacopy_lib = ""
+    if use_wpscbs:
+        resolved_dnacopy_lib = ensure_patched_dnacopy(
+            rscript_path=rscript_path,
+            explicit_lib=r_lib_dnacopy,
+        )
 
     seg_stats = None
     if method == "pscbs":
         if threshold is not None:
             eff_threshold = float(threshold)
             seg_stats = {"mode": "fixed", "undo_tcn": eff_threshold}
+        elif use_wpscbs:
+            eff_threshold, seg_stats = _compute_wave_adaptive_threshold_weighted(
+                var_df,
+                base_threshold=base_threshold,
+                wave_mult=wave_mult,
+                max_threshold=max_threshold,
+                wgs_mode=wgs_mode,
+            )
         else:
             eff_threshold, seg_stats = _compute_wave_adaptive_threshold(
                 var_df,
@@ -775,15 +1137,13 @@ def _do_segmentation(
                 max_threshold=max_threshold,
                 wgs_mode=wgs_mode,
             )
-        if output_prefix and seg_stats is not None:
-            try:
-                out_dir = Path(output_prefix)
-                out_dir.mkdir(parents=True, exist_ok=True)
-                (out_dir / f"{cnarr.sample_id}_seg_stats.json").write_text(
-                    json.dumps(seg_stats, indent=2) + "\n"
-                )
-            except Exception as exc:
-                logging.warning("Could not write seg_stats.json: %s", exc)
+        if seg_stats is not None:
+            seg_stats["engine"] = "wpscbs" if use_wpscbs else "pscbs_unweighted"
+            seg_stats["min_width"] = int(min_width)
+            if use_wpscbs:
+                seg_stats["sdundo_sd_mode"] = str(sdundo_sd_mode)
+                seg_stats["sdundo_se_w0"] = float(sdundo_se_w0)
+                seg_stats.update(ivw_info)
     else:
         eff_threshold = threshold
 
@@ -804,6 +1164,13 @@ def _do_segmentation(
                 str(workers),
                 chr_prefix,
             ]
+            if use_wpscbs:
+                cmd.extend([
+                    str(int(min_width)),
+                    str(resolved_dnacopy_lib),
+                    str(sdundo_sd_mode),
+                    f"{float(sdundo_se_w0):.4f}",
+                ])
             proc = subprocess.run(cmd, capture_output=True, text=True)
             if proc.returncode != 0:
                 if proc.stderr:
@@ -819,6 +1186,21 @@ def _do_segmentation(
                     + ("\n".join(err_tail) if err_tail else "(no stderr output)")
                 )
             seg_out = proc.stdout
+            if seg_stats is not None:
+                for line in (proc.stderr or "").splitlines():
+                    if "WPSCBS summary" in line:
+                        seg_stats["r_diag"] = line.strip()
+                        logging.info("%s", line.strip())
+
+    if output_prefix and seg_stats is not None:
+        try:
+            out_dir = Path(output_prefix)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / f"{cnarr.sample_id}_seg_stats.json").write_text(
+                json.dumps(seg_stats, indent=2) + "\n"
+            )
+        except Exception as exc:
+            logging.warning("Could not write seg_stats.json: %s", exc)
 
     # Convert R SEG table stdout back into a 0-indexed CNVkit CopyNumArray
     seg_text = seg_out.decode("utf-8") if isinstance(seg_out, bytes) else str(seg_out)
@@ -829,11 +1211,27 @@ def _do_segmentation(
     # endpoints snap to its own bins (prevents female chrX end-coordinate corruption).
     seg_by_chrom = {chrom: sub for chrom, sub in segarr.by_chromosome()}
     transferred_parts = []
+    total_desert_merged = 0
     for chrom, subcn in cnarr.by_chromosome():
         subseg = seg_by_chrom.get(chrom)
         if subseg is None or not len(subseg):
             continue
+        if (not wgs_mode) and merge_desert_max_targets >= 0:
+            subseg, n_m = merge_desert_segments(
+                subseg,
+                subcn,
+                max_targets=merge_desert_max_targets,
+                max_len=merge_desert_max_len,
+            )
+            total_desert_merged += n_m
         transferred_parts.append(transfer_fields(subseg, subcn).data)
+    if total_desert_merged:
+        logging.info(
+            "Merged %d short off-target desert segment(s) (<=%d targets, <%g Mb).",
+            total_desert_merged,
+            merge_desert_max_targets,
+            merge_desert_max_len / 1e6,
+        )
 
     if transferred_parts:
         segarr = segarr.as_dataframe(pd.concat(transferred_parts, ignore_index=True))
@@ -873,6 +1271,16 @@ def __main__(args: argparse.Namespace) -> None:
         base_threshold=args.base_threshold,
         wave_mult=args.wave_mult,
         max_threshold=args.max_threshold,
+        antitarget_min=args.antitarget_min,
+        antitarget_max=args.antitarget_max,
+        merge_desert_max_targets=args.merge_desert_max_targets,
+        merge_desert_max_len=args.merge_desert_max_len,
+        weighted_pscbs=(not args.unweighted_pscbs),
+        ivw_antitarget=(not args.no_ivw_antitarget),
+        min_width=args.min_width,
+        sdundo_sd_mode=args.sdundo_sd_mode,
+        sdundo_se_w0=args.sdundo_se_w0,
+        r_lib_dnacopy=args.r_lib_dnacopy,
     )
     if args.dataframe:
         segments, dframe = results
@@ -945,6 +1353,72 @@ P_segment.add_argument(
     help="""Upper cap for WES wave-adaptive undoTCN scaling. [Default: %(default)g]""",
 )
 P_segment.add_argument(
+    "--antitarget-min",
+    type=float,
+    default=-4.0,
+    help="""Lower log2 bound for WES Antitarget bins passed to PSCBS (retains intronic
+            focal deletions such as CDKN2A). [Default: %(default)g]""",
+)
+P_segment.add_argument(
+    "--antitarget-max",
+    type=float,
+    default=1.2,
+    help="""Upper log2 bound for WES Antitarget bins passed to PSCBS (suppresses positive
+            off-target capture/PoN spikes while keeping arm-level gains). [Default: %(default)g]""",
+)
+P_segment.add_argument(
+    "--merge-desert-max-targets",
+    type=int,
+    default=0,
+    help="""Post-PSCBS WES cleanup: absorb short (< --merge-desert-max-len) off-target
+            segments containing at most this many on-target bins into flanking segments.
+            Set to -1 to disable. [Default: %(default)d]""",
+)
+P_segment.add_argument(
+    "--merge-desert-max-len",
+    type=int,
+    default=5_000_000,
+    help="""Maximum length in bp of off-target desert segments eligible for post-PSCBS
+            merging. [Default: %(default)d]""",
+)
+P_segment.add_argument(
+    "--unweighted-pscbs",
+    action="store_true",
+    help="""Use legacy unweighted Non-Paired PSCBS instead of weighted WES PSCBS
+            (WGS mode always uses unweighted PSCBS).""",
+)
+P_segment.add_argument(
+    "--no-ivw-antitarget",
+    action="store_true",
+    help="""Disable per-sample empirical inverse-variance calibration of WES Antitarget
+            weights in weighted PSCBS.""",
+)
+P_segment.add_argument(
+    "--min-width",
+    type=int,
+    default=5,
+    help="""Minimum bin width for weighted TCN CBS segmentation. [Default: %(default)d]""",
+)
+P_segment.add_argument(
+    "--sdundo-sd-mode",
+    choices=["unweighted", "weighted"],
+    default="unweighted",
+    help="""Trimmed-SD scale used for weighted-median sdundo merging [Default: %(default)s].""",
+)
+P_segment.add_argument(
+    "--sdundo-se-w0",
+    type=float,
+    default=0.0,
+    help="""Optional finite-sample SE penalty W0 in sdundo cutoff * sqrt(1 + W0 / W_min)
+            [Default: %(default)g].""",
+)
+P_segment.add_argument(
+    "--r-lib-dnacopy",
+    default="",
+    help="""Optional explicit R library directory containing patched DNAcopy >= 1.86.0.9001
+            (auto-resolved/compiled offline from workflow/vendor/ when omitted).""",
+)
+P_segment.add_argument(
     "--drop-low-coverage",
     action="store_true",
     help="""Drop isolated very-low-coverage bins before segmentation while rescuing
@@ -954,10 +1428,10 @@ P_segment.add_argument(
     "--drop-outliers",
     metavar="FACTOR",
     type=float,
-    default=10,
+    default=3,
     help="""Drop isolated outlier bins more than this many multiples of the 95th quantile away
-            from the average within a rolling window. Set to 0 for no outlier filtering.
-            [Default: %(default)g]""",
+            from the average within a rolling window (contiguous >=4-bin focal runs are protected).
+            Set to 0 for no outlier filtering. [Default: %(default)g]""",
 )
 P_segment.add_argument(
     "--rscript-path",
